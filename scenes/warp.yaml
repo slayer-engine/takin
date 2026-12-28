@@ -1,0 +1,31 @@
+# A thing nobody has made yet, out of warps: parts/kettle.yaml is the thing,
+# and this is the room it stands in.
+$schema: https://github.com/janearc/slayer/schemas/ecosystem-v2.json
+scene:
+  name: a kettle made of warps
+  setting: space
+  light: none
+  seed: 1
+  film: {width: 1600, height: 900, rays: 4, wide: 30, exposure: 1}
+  cameras:
+    front:
+      location: {at: [0.9, -1.9, 0.75]}
+      orientation: {look_at: [0, 0, 0.2]}
+  recipes:
+    kettle: {vehicle: {file: parts/kettle.yaml}}
+  set:
+    things:
+      kettle: {recipe: kettle, seed: 1, complexity: demo, east: 0, north: 0}
+  world:
+    unit: 1
+    materials:
+      table: {colour: {srgb_linear: [0.34, 0.22, 0.14]}, source: eye}
+    boxes:
+      table: {material: table, middle: [0, 0, -0.05], size: [6, 6, 0.1], source: eye}
+    suns:
+      window: {toward: [-3, -4, 5], colour: {srgb_linear: [2.4, 2.3, 2.1]}, source: eye}
+    sky:
+      horizon: {srgb_linear: [0.50, 0.52, 0.55]}
+      zenith: {srgb_linear: [0.60, 0.64, 0.70]}
+      ground: {srgb_linear: [0.2, 0.18, 0.16]}
+      source: eye

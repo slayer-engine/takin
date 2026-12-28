@@ -1,0 +1,15 @@
+version: 1
+name: kettle
+paint: [0.05, 0.16, 0.22]
+trim: [0.6, 0.45, 0.2]
+# along, in this file, runs nose to tail; out is to the side; up is up. metres.
+parts:
+  # a pot: a tube standing up, wide at its foot. start and end are its middle line
+  - {name: pot/body, shape: warp-tube, finish: lacquer, at: [0, 0, 0], start: [0, 0.01, 0], end: [0, 0.24, 0], start-radius: 0.15, end-radius: 0.10}
+  - {name: pot/lid, shape: warp-tube, finish: chrome, at: [0, 0, 0], start: [0, 0.235, 0], end: [0, 0.262, 0], start-radius: 0.085, end-radius: 0.06}
+  - {name: pot/knob, shape: warp-tube, finish: dark, at: [0, 0, 0], start: [0, 0.255, 0], end: [0, 0.30, 0], start-radius: 0.014, end-radius: 0.022}
+  # a spout: a hollow sweep along a curve. it starts inside the pot. a tangent
+  # is about as long as the way to the next knot
+  - {name: pot/spout, shape: warp-sweep, finish: lacquer, at: [0, 0, 0], radius: 0.026, inner-start-radius: 0.019, open-ends: true, knots: [{at: [0, 0.08, -0.10], tangent: [0, 0.02, -0.18]}, {at: [0, 0.22, -0.24], tangent: [0, 0.18, -0.08]}]}
+  # a handle: a solid sweep, from one side of the pot over to the other
+  - {name: pot/handle, shape: warp-sweep, finish: chrome, at: [0, 0, 0], radius: 0.010, knots: [{at: [0, 0.20, 0.09], tangent: [0, 0.22, 0.22]}, {at: [0, 0.40, 0], tangent: [0, 0, -0.30]}, {at: [0, 0.20, -0.09], tangent: [0, -0.22, 0.22]}]}

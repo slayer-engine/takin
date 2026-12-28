@@ -1,0 +1,372 @@
+# every kind in manufactory's catalogue, as sh tools/kinds.sh dist found it, from
+# slayer v0.2.1 a3e77c50ee03 and manufactory v0.2.1 177485f93cd8
+# gpu: the graphics processor draws it. no: it does not yet, and why.
+# then what a scene writes: a kind on the thing itself, or a recipe the thing names,
+# as scenes/catalogue.yaml does with teak.
+gpu 747-8  recipe {vehicle: {kind: 747-8}}
+gpu a380-800  recipe {vehicle: {kind: a380-800}}
+gpu access-stairs  kind: access-stairs
+gpu aeos  kind: aeos
+gpu ah-1z  recipe {vehicle: {kind: ah-1z}}
+gpu alfa  kind: alfa
+gpu alfa-hero  kind: alfa-hero
+gpu allison-t56  recipe {gadget-assembly: {name: allison-t56}}
+gpu american-elm  kind: american-elm
+gpu american-elm-autumn  kind: american-elm-autumn
+gpu american-elm-bare  kind: american-elm-bare
+gpu apo-refractor-5  kind: apo-refractor-5
+gpu apollo-csm  kind: apollo-csm
+gpu apollo-lunar-module  kind: apollo-lunar-module
+gpu ariel-atom-4-chassis  recipe {vehicle: {kind: ariel-atom-4-chassis}}
+gpu arktika-ok900a  recipe {gadget-assembly: {name: arktika-ok900a}}
+gpu arktika-ritm200  recipe {gadget-assembly: {name: arktika-ritm200}}
+gpu atlas-haleakala  kind: atlas-haleakala
+gpu auto-union-type-c  recipe {vehicle: {kind: auto-union-type-c}}
+gpu auto-union-type-c-v16-display  recipe {gadget-assembly: {name: auto-union-type-c-v16-display}}
+gpu basin-fine-turf  kind: basin-fine-turf
+gpu basin-meadow  kind: basin-meadow
+gpu bivouac  kind: bivouac
+gpu bonfire  kind: bonfire
+gpu boulder  kind: boulder
+gpu bridge  kind: bridge
+gpu brugmansia  kind: brugmansia
+gpu cable-tray  kind: cable-tray
+gpu campfire  kind: campfire
+gpu can  kind: can
+gpu caspian-sea-monster  recipe {vehicle: {kind: caspian-sea-monster}}
+gpu cassini  kind: cassini
+gpu cassini-huygens  kind: cassini-huygens
+gpu caterpillar-c15-hemtt-display  recipe {gadget-assembly: {name: caterpillar-c15-hemtt-display}}
+gpu cfht  kind: cfht
+gpu city-apartment  kind: city-apartment
+gpu city-clustered-10000  kind: city-clustered-10000
+gpu city-clustered-green-10000  kind: city-clustered-green-10000
+gpu city-clustered-night-10000  kind: city-clustered-night-10000
+gpu city-grid-10000  kind: city-grid-10000
+gpu city-rowhouse  kind: city-rowhouse
+gpu city-tower  kind: city-tower
+gpu cobble  kind: cobble
+gpu condominium  kind: condominium
+gpu cooling-unit  kind: cooling-unit
+gpu daf-xf  recipe {vehicle: {kind: daf-xf}}
+gpu dallara-f312-chassis  recipe {vehicle: {kind: dallara-f312-chassis}}
+gpu desmosedici-stradale  recipe {gadget-engine: {kind: desmosedici-stradale}}
+gpu desmosedici-stradale-power-unit  recipe {gadget-assembly: {name: desmosedici-stradale-power-unit}}
+gpu detroit-diesel-8v-71  recipe {gadget-engine: {kind: detroit-diesel-8v-71}}
+gpu detroit-diesel-8v-71-power-unit  recipe {gadget-assembly: {name: detroit-diesel-8v-71-power-unit}}
+gpu dkist  kind: dkist
+gpu dobrynin-vd-7-display  recipe {gadget-assembly: {name: dobrynin-vd-7-display}}
+gpu dobsonian-36  kind: dobsonian-36
+gpu double-mamba  recipe {gadget-assembly: {name: double-mamba}}
+gpu elt  kind: elt
+gpu equipment-cabinet  kind: equipment-cabinet
+gpu equipment-trailer  kind: equipment-trailer
+gpu europrop-tp400-d6  recipe {gadget-assembly: {name: europrop-tp400-d6}}
+gpu f-104  recipe {vehicle: {kind: f-104}}
+gpu f-14  recipe {vehicle: {kind: f-14}}
+gpu f-15  recipe {vehicle: {kind: f-15}}
+gpu f-22  recipe {vehicle: {kind: f-22}}
+gpu f110  recipe {jet-display: {kind: f110}}
+gpu f110-power-unit  recipe {gadget-assembly: {name: f110-power-unit}}
+gpu f119  recipe {jet-display: {kind: f119}}
+gpu f119-power-unit  recipe {gadget-assembly: {name: f119-power-unit}}
+gpu f135  recipe {jet-display: {kind: f135}}
+gpu f135-power-unit  recipe {gadget-assembly: {name: f135-power-unit}}
+gpu fallen-cherry-petals  kind: fallen-cherry-petals
+gpu faulkes-north  kind: faulkes-north
+gpu ferry  kind: ferry
+gpu ferry-at-anchor  kind: ferry-at-anchor
+gpu fiat-s76  recipe {vehicle: {kind: fiat-s76}}
+gpu fiat-s76-four-display  recipe {gadget-assembly: {name: fiat-s76-four-display}}
+gpu fishing-boat  kind: fishing-boat
+gpu fishing-boat-at-anchor  kind: fishing-boat-at-anchor
+gpu frontage  kind: frontage
+gpu frontage-dive  kind: frontage-dive
+gpu frontage-one  kind: frontage-one
+gpu frontage-ramen  kind: frontage-ramen
+gpu gargoyle-allosaurus-concrete  kind: gargoyle-allosaurus-concrete
+gpu gargoyle-allosaurus-granite  kind: gargoyle-allosaurus-granite
+gpu gargoyle-cornice-concrete  kind: gargoyle-cornice-concrete
+gpu gargoyle-cornice-granite  kind: gargoyle-cornice-granite
+gpu gargoyle-hatzegopteryx-concrete  kind: gargoyle-hatzegopteryx-concrete
+gpu gargoyle-hatzegopteryx-granite  kind: gargoyle-hatzegopteryx-granite
+gpu gargoyle-orca-concrete  kind: gargoyle-orca-concrete
+gpu gargoyle-orca-granite  kind: gargoyle-orca-granite
+gpu gargoyle-pliosaur-concrete  kind: gargoyle-pliosaur-concrete
+gpu gargoyle-pliosaur-granite  kind: gargoyle-pliosaur-granite
+gpu gargoyle-squid-concrete  kind: gargoyle-squid-concrete
+gpu gargoyle-squid-granite  kind: gargoyle-squid-granite
+gpu garrett-t76  recipe {gadget-assembly: {name: garrett-t76}}
+gpu ge-ct7-9c3  recipe {gadget-assembly: {name: ge-ct7-9c3}}
+gpu ge-f404-display  recipe {gadget-assembly: {name: ge-f404-display}}
+gpu ge-genx-2b-display  recipe {gadget-assembly: {name: ge-genx-2b-display}}
+gpu ge-j79-display  recipe {gadget-assembly: {name: ge-j79-display}}
+gpu ge-lm1600  recipe {gadget-assembly: {name: ge-lm1600}}
+gpu ge-lm2500  recipe {gadget-assembly: {name: ge-lm2500}}
+gpu ge-lm2500-plus-g4  recipe {gadget-assembly: {name: ge-lm2500-plus-g4}}
+gpu ge-lm500  recipe {gadget-assembly: {name: ge-lm500}}
+gpu ge-t64-sea-dragon-display  recipe {gadget-assembly: {name: ge-t64-sea-dragon-display}}
+gpu ge-t700-401c-display  recipe {gadget-assembly: {name: ge-t700-401c-display}}
+gpu gemini  kind: gemini
+gpu gemini-north  kind: gemini-north
+gpu generator  kind: generator
+gpu geodss  kind: geodss
+gpu geodss-site  kind: geodss-site
+gpu griffith  kind: griffith
+gpu guide-star-launcher  kind: guide-star-launcher
+gpu handrail  kind: handrail
+gpu hatz-gargoyle  kind: hatz-gargoyle
+gpu hemtt  recipe {vehicle: {kind: hemtt}}
+gpu home  kind: home
+gpu honda-k20c1-atom-display  recipe {gadget-assembly: {name: honda-k20c1-atom-display}}
+gpu hubble  kind: hubble
+gpu human-scale-2m  kind: human-scale-2m
+gpu huygens  kind: huygens
+gpu irtf  kind: irtf
+gpu j58-power-unit  recipe {gadget-assembly: {name: j58-power-unit}}
+gpu jacaranda  kind: jacaranda
+gpu japanese-wisteria  kind: japanese-wisteria
+gpu jcmt  kind: jcmt
+gpu jefferson-memorial  kind: jefferson-memorial
+gpu jimo  kind: jimo
+gpu ka-50  recipe {vehicle: {kind: ka-50}}
+gpu kamaz  recipe {vehicle: {kind: kamaz}}
+gpu kamaz-740662-display  recipe {gadget-assembly: {name: kamaz-740662-display}}
+gpu keck-i  kind: keck-i
+gpu keck-ii  kind: keck-ii
+gpu klimov-rd-33-display  recipe {gadget-assembly: {name: klimov-rd-33-display}}
+gpu klimov-tv3-117vma-display  recipe {gadget-assembly: {name: klimov-tv3-117vma-display}}
+gpu kuznetsov-nk-12  recipe {gadget-engine: {kind: kuznetsov-nk-12}}
+gpu kuznetsov-nk-12-power-unit  recipe {gadget-assembly: {name: kuznetsov-nk-12-power-unit}}
+gpu landform-caldera-volcano  kind: landform-caldera-volcano
+gpu landform-mountain-massif  kind: landform-mountain-massif
+gpu lashed-street  kind: lashed-street
+gpu lenin-ok150  recipe {gadget-assembly: {name: lenin-ok150}}
+gpu lenin-ok900  recipe {gadget-assembly: {name: lenin-ok900}}
+gpu log  kind: log
+gpu macro-inhabited-bridge  kind: macro-inhabited-bridge
+gpu macro-terraced-arcology  kind: macro-terraced-arcology
+gpu macro-twisted-spires  kind: macro-twisted-spires
+gpu mariner-10  kind: mariner-10
+gpu maser  kind: maser
+gpu mazda-13b  recipe {gadget-engine: {kind: mazda-13b}}
+gpu mazda-13b-power-unit  recipe {gadget-assembly: {name: mazda-13b-power-unit}}
+gpu mazda-20b  recipe {gadget-engine: {kind: mazda-20b}}
+gpu mazda-20b-power-unit  recipe {gadget-assembly: {name: mazda-20b-power-unit}}
+gpu mcrn-larson  kind: mcrn-larson
+gpu mcrn-larson-landed  kind: mcrn-larson-landed
+gpu mees-solar  kind: mees-solar
+gpu mercedes-f3-power-display  recipe {gadget-assembly: {name: mercedes-f3-power-display}}
+gpu mercedes-om934-display  recipe {gadget-assembly: {name: mercedes-om934-display}}
+gpu mercury-capsule  kind: mercury-capsule
+gpu mercury-qc4-1100  recipe {gadget-assembly: {name: mercury-qc4-1100}}
+gpu mercury-qc4-1550  recipe {gadget-assembly: {name: mercury-qc4-1550}}
+gpu merlin-v12  recipe {gadget-engine: {kind: merlin-v12}}
+gpu merlin-v12-power-unit  recipe {gadget-assembly: {name: merlin-v12-power-unit}}
+gpu mh-53e  recipe {vehicle: {kind: mh-53e}}
+gpu mig-25  recipe {vehicle: {kind: mig-25}}
+gpu mig-29  recipe {vehicle: {kind: mig-29}}
+gpu mig-31  recipe {vehicle: {kind: mig-31}}
+gpu mirror-gantry  kind: mirror-gantry
+gpu mlk-memorial  kind: mlk-memorial
+gpu mobile-crane  kind: mobile-crane
+gpu mssc-1-6m  kind: mssc-1-6m
+gpu mssc-twin-1-2m  kind: mssc-twin-1-2m
+gpu mutsu  recipe {gadget-assembly: {name: mutsu}}
+gpu napier-deltic  recipe {gadget-assembly: {name: napier-deltic}}
+gpu new-horizons  kind: new-horizons
+gpu new-horizons-vtad  kind: new-horizons-vtad
+gpu nhra-top-fuel-500  recipe {gadget-assembly: {name: nhra-top-fuel-500}}
+gpu nissan-l28e  recipe {gadget-assembly: {name: nissan-l28e}}
+gpu nissan-l28et  recipe {gadget-assembly: {name: nissan-l28et}}
+gpu nissan-vr30ddtt  recipe {gadget-assembly: {name: nissan-vr30ddtt}}
+gpu nissan-vr38dett-nismo  recipe {gadget-assembly: {name: nissan-vr38dett-nismo}}
+gpu ns-savannah  recipe {gadget-assembly: {name: ns-savannah}}
+gpu optical-observatory  kind: optical-observatory
+gpu otto-hahn  recipe {gadget-assembly: {name: otto-hahn}}
+gpu owl  kind: owl
+gpu owl-shelter  kind: owl-shelter
+gpu paccar-mx13-display  recipe {gadget-assembly: {name: paccar-mx13-display}}
+gpu packard-bentley-mavis  recipe {vehicle: {kind: packard-bentley-mavis}}
+gpu packard-mavis-v12-display  recipe {gadget-assembly: {name: packard-mavis-v12-display}}
+gpu palomar  kind: palomar
+gpu panstarrs-1  kind: panstarrs-1
+gpu panstarrs-2  kind: panstarrs-2
+gpu pebble  kind: pebble
+gpu pier  kind: pier
+gpu pratt-whitney-t34-p3  recipe {gadget-assembly: {name: pratt-whitney-t34-p3}}
+gpu prima  kind: prima
+gpu pwa-f100-eagle-display  recipe {gadget-assembly: {name: pwa-f100-eagle-display}}
+gpu pwa-tf30-tomcat-display  recipe {gadget-assembly: {name: pwa-tf30-tomcat-display}}
+gpu pwa-yf119-display  recipe {gadget-assembly: {name: pwa-yf119-display}}
+gpu pwc-pt6a-68  recipe {gadget-assembly: {name: pwc-pt6a-68}}
+gpu pwc-pw127g  recipe {gadget-assembly: {name: pwc-pw127g}}
+gpu rb26dett  recipe {gadget-engine: {kind: rb26dett}}
+gpu rb26dett-power-unit  recipe {gadget-assembly: {name: rb26dett-power-unit}}
+gpu retail-block  kind: retail-block
+gpu rolls-royce-ae2100d2  recipe {gadget-assembly: {name: rolls-royce-ae2100d2}}
+gpu rolls-royce-ae2100d3  recipe {gadget-assembly: {name: rolls-royce-ae2100d3}}
+gpu rolls-royce-dart  recipe {gadget-assembly: {name: rolls-royce-dart}}
+gpu rolls-royce-mt30  recipe {gadget-assembly: {name: rolls-royce-mt30}}
+gpu rolls-royce-trent-900-display  recipe {gadget-assembly: {name: rolls-royce-trent-900-display}}
+gpu rolls-royce-tyne-mk22  recipe {gadget-assembly: {name: rolls-royce-tyne-mk22}}
+gpu roman  kind: roman
+gpu rubin  kind: rubin
+gpu sampan  kind: sampan
+gpu sampan-at-anchor  kind: sampan-at-anchor
+gpu saturn-al-31f-display  recipe {gadget-assembly: {name: saturn-al-31f-display}}
+gpu saturn-al-41f1-display  recipe {gadget-assembly: {name: saturn-al-41f1-display}}
+gpu saturn-ib  kind: saturn-ib
+gpu saturn-v  kind: saturn-v
+gpu saturn-v-apollo  kind: saturn-v-apollo
+gpu scaffold-tower  kind: scaffold-tower
+gpu scania-dc13-display  recipe {gadget-assembly: {name: scania-dc13-display}}
+gpu scania-r  recipe {vehicle: {kind: scania-r}}
+gpu scavenged-cluster  kind: scavenged-cluster
+gpu sct-24  kind: sct-24
+gpu service-truck  kind: service-truck
+gpu sevmorput  recipe {gadget-assembly: {name: sevmorput}}
+gpu shadow-chevrolet-v8-display  recipe {gadget-assembly: {name: shadow-chevrolet-v8-display}}
+gpu shadow-mk1  recipe {vehicle: {kind: shadow-mk1}}
+gpu shipping-crate  kind: shipping-crate
+gpu shvetsov-ash-73tk  recipe {gadget-engine: {kind: shvetsov-ash-73tk}}
+gpu shvetsov-ash-73tk-power-unit  recipe {gadget-assembly: {name: shvetsov-ash-73tk-power-unit}}
+gpu sign-awning  kind: sign-awning
+gpu sign-blade  kind: sign-blade
+gpu sign-roof  kind: sign-roof
+gpu sign-screen  kind: sign-screen
+gpu sls-block-1  kind: sls-block-1
+gpu sls-core-tank  kind: sls-core-tank
+gpu sma-antenna  kind: sma-antenna
+gpu sma-array  kind: sma-array
+gpu soho  kind: soho
+gpu solarc  kind: solarc
+gpu soloviev-d30f6-display  recipe {gadget-assembly: {name: soloviev-d30f6-display}}
+gpu southern-indian-azalea  kind: southern-indian-azalea
+gpu soyuz-ms  kind: soyuz-ms
+gpu space-observatory  kind: space-observatory
+gpu spitzer  kind: spitzer
+gpu spotlight  kind: spotlight
+gpu sr20det  recipe {gadget-engine: {kind: sr20det}}
+gpu sr20det-power-unit  recipe {gadget-assembly: {name: sr20det-power-unit}}
+gpu star-magnolia  kind: star-magnolia
+gpu street  kind: street
+gpu su-34  recipe {vehicle: {kind: su-34}}
+gpu su-57  recipe {vehicle: {kind: su-57}}
+gpu subaru  kind: subaru
+gpu superblock  kind: superblock
+gpu tatra  recipe {vehicle: {kind: tatra}}
+gpu tatra-t3c928-display  recipe {gadget-assembly: {name: tatra-t3c928-display}}
+gpu taymyr-klt40m  recipe {gadget-assembly: {name: taymyr-klt40m}}
+gpu terrace-groningen  kind: terrace-groningen
+gpu terrace-midwest  kind: terrace-midwest
+gpu terrace-portofino  kind: terrace-portofino
+gpu terrace-san-francisco  kind: terrace-san-francisco
+gpu tissue-study-opaque  kind: tissue-study-opaque
+gpu tlrs-4  kind: tlrs-4
+gpu tomahawk-display  recipe {vehicle: {kind: tomahawk-display}}
+gpu tower  kind: tower
+gpu toyota-1jz-fse  recipe {gadget-assembly: {name: toyota-1jz-fse}}
+gpu toyota-1jz-ge  recipe {gadget-assembly: {name: toyota-1jz-ge}}
+gpu toyota-1jz-gte  recipe {gadget-assembly: {name: toyota-1jz-gte}}
+gpu toyota-2jz-fse  recipe {gadget-assembly: {name: toyota-2jz-fse}}
+gpu toyota-2jz-ge  recipe {gadget-assembly: {name: toyota-2jz-ge}}
+gpu toyota-2jz-gte  recipe {gadget-assembly: {name: toyota-2jz-gte}}
+gpu tumansky-r15b-300-display  recipe {gadget-assembly: {name: tumansky-r15b-300-display}}
+gpu uh-88  kind: uh-88
+gpu ukirt  kind: ukirt
+gpu unimog  recipe {vehicle: {kind: unimog}}
+gpu utility-pickup  kind: utility-pickup
+gpu village  kind: village
+gpu village-house  kind: village-house
+gpu vlba-maunakea  kind: vlba-maunakea
+gpu voyager-1  kind: voyager-1
+gpu voyager-2  kind: voyager-2
+gpu washington-monument  kind: washington-monument
+gpu washington-monument-lit  kind: washington-monument-lit
+gpu weather-mast  kind: weather-mast
+gpu webb  kind: webb
+gpu williams-f107-exhibit  recipe {gadget-assembly: {name: williams-f107-exhibit}}
+gpu winnebago  kind: winnebago
+gpu work-platform  kind: work-platform
+gpu x-1  recipe {vehicle: {kind: x-1}}
+gpu x-15  recipe {vehicle: {kind: x-15}}
+gpu x-31  recipe {vehicle: {kind: x-31}}
+gpu xa102  recipe {jet-display: {kind: xa102}}
+gpu xa102-power-unit  recipe {gadget-assembly: {name: xa102-power-unit}}
+gpu xb-70  recipe {vehicle: {kind: xb-70}}
+gpu xlr11-display  recipe {gadget-assembly: {name: xlr11-display}}
+gpu xlr99-display  recipe {gadget-assembly: {name: xlr99-display}}
+gpu yf-23  recipe {vehicle: {kind: yf-23}}
+gpu yj93  recipe {jet-display: {kind: yj93}}
+gpu yj93-power-unit  recipe {gadget-assembly: {name: yj93-power-unit}}
+gpu yoshino-blossom  kind: yoshino-blossom
+gpu yurt  kind: yurt
+no  adult-chest-dark-high-chroma  kind: adult-chest-dark-high-chroma  CPU-only surface subsurface diffusion
+no  adult-chest-dark-high-contrast  kind: adult-chest-dark-high-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-dark-low-contrast  kind: adult-chest-dark-low-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-light-high-chroma  kind: adult-chest-light-high-chroma  CPU-only surface subsurface diffusion
+no  adult-chest-light-high-contrast  kind: adult-chest-light-high-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-light-low-contrast  kind: adult-chest-light-low-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-medium-high-chroma  kind: adult-chest-medium-high-chroma  CPU-only surface subsurface diffusion
+no  adult-chest-medium-high-contrast  kind: adult-chest-medium-high-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-medium-low-contrast  kind: adult-chest-medium-low-contrast  CPU-only surface subsurface diffusion
+no  adult-chest-study-asymmetric  kind: adult-chest-study-asymmetric  CPU-only surface subsurface diffusion
+no  adult-chest-study-broad  kind: adult-chest-study-broad  CPU-only surface subsurface diffusion
+no  adult-chest-study-long  kind: adult-chest-study-long  CPU-only surface subsurface diffusion
+no  adult-human-auricle  kind: adult-human-auricle  CPU-only surface subsurface diffusion
+no  adult-human-auricle-thin-skin  kind: adult-human-auricle-thin-skin  CPU-only thin tissue transmission
+no  adult-human-body-hair  kind: adult-human-body-hair  CPU-only surface subsurface diffusion
+no  adult-human-cheek-scar  kind: adult-human-cheek-scar  CPU-only surface subsurface diffusion
+no  adult-human-details  kind: adult-human-details  CPU-only surface subsurface diffusion
+no  adult-human-facial-hair  kind: adult-human-facial-hair  CPU-only surface subsurface diffusion
+no  adult-human-groom-fibre  kind: adult-human-groom-fibre  CPU-only surface subsurface diffusion
+no  adult-human-groom-medium  kind: adult-human-groom-medium  CPU-only surface subsurface diffusion
+no  adult-human-groom-medium-field  kind: adult-human-groom-medium-field  CPU-only surface subsurface diffusion
+no  adult-human-groom-medium-field-wisps  kind: adult-human-groom-medium-field-wisps  CPU-only surface subsurface diffusion
+no  adult-human-groom-medium-layered  kind: adult-human-groom-medium-layered  CPU-only surface subsurface diffusion
+no  adult-human-iris-blue  kind: adult-human-iris-blue  CPU-only surface subsurface diffusion
+no  adult-human-iris-brown  kind: adult-human-iris-brown  CPU-only surface subsurface diffusion
+no  adult-human-iris-hazel  kind: adult-human-iris-hazel  CPU-only surface subsurface diffusion
+no  adult-human-male-study  kind: adult-human-male-study  CPU-only surface subsurface diffusion
+no  adult-human-neutral  kind: adult-human-neutral  CPU-only surface subsurface diffusion
+no  adult-human-reach-clip  no recipe was found for it
+no  adult-human-reaching  kind: adult-human-reaching  CPU-only surface subsurface diffusion
+no  adult-human-thin-skin  kind: adult-human-thin-skin  CPU-only thin tissue transmission
+no  adult-human-vellus-study  kind: adult-human-vellus-study  CPU-only surface subsurface diffusion
+no  adult-human-wider-stance  kind: adult-human-wider-stance  CPU-only surface subsurface diffusion
+no  bubble-stream  no recipe was found for it
+no  chip  no recipe was found for it
+no  j58  no recipe was found for it
+no  j58-test-stand  no recipe was found for it
+no  laser-amber  no recipe was found for it
+no  laser-blue  no recipe was found for it
+no  laser-cyan  no recipe was found for it
+no  laser-green  no recipe was found for it
+no  laser-magenta  no recipe was found for it
+no  laser-red  no recipe was found for it
+no  laser-white  no recipe was found for it
+no  slab  no recipe was found for it
+no  stage-scaffold  no recipe was found for it
+no  stage-tower  no recipe was found for it
+no  strobe  no recipe was found for it
+no  tissue-study-2mm  kind: tissue-study-2mm  CPU-only thin tissue transmission
+no  tissue-study-4mm  kind: tissue-study-4mm  CPU-only thin tissue transmission
+no  tissue-study-8mm  kind: tissue-study-8mm  CPU-only thin tissue transmission
+no  venera-lander  no recipe was found for it
+no  wide-v12  no recipe was found for it
+no  wide-v12-assembled-engine  no recipe was found for it
+no  wide-v12-connecting-rod  no recipe was found for it
+no  wide-v12-crankshaft  no recipe was found for it
+no  wide-v12-cylinder-head  no recipe was found for it
+no  wide-v12-fuel-manifold  no recipe was found for it
+no  wide-v12-hydraulic-manifold  no recipe was found for it
+no  wide-v12-intake-manifold  no recipe was found for it
+no  wide-v12-intercooler  no recipe was found for it
+no  wide-v12-piston  no recipe was found for it
+no  wide-v12-propane-air-manifold  no recipe was found for it
+no  wide-v12-supercharger  no recipe was found for it
+no  wide-v12-turbocharger  no recipe was found for it
+no  yoshino-cherry  kind: yoshino-cherry  CPU-only procedural surface finish
+no  yoshino-cherry-autumn  kind: yoshino-cherry-autumn  CPU-only procedural surface finish
+no  yoshino-cherry-bare  kind: yoshino-cherry-bare  CPU-only procedural surface finish

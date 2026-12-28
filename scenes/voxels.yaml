@@ -1,0 +1,44 @@
+# Something carved: parts/idol.yaml is a block of small cubes, filled and cut.
+# Two of the same, one left as cubes and one smoothed.
+$schema: https://github.com/janearc/slayer/schemas/ecosystem-v2.json
+scene:
+  name: carved from voxels
+  setting: space
+  light: none
+  film: {width: 1600, height: 900, rays: 4, wide: 36, exposure: 1}
+  cameras:
+    front:
+      location: {at: [0, -5.2, 1.5]}
+      orientation: {look_at: [0, 0, 0.85]}
+  world:
+    materials:
+      stone: {colour: {srgb_linear: [0.5, 0.5, 0.5]}, source: eye}
+      ground: {colour: {srgb_linear: [0.36, 0.31, 0.25]}, source: eye}
+    boxes:
+      ground: {material: ground, middle: [0, 0, -0.5], size: [60, 60, 1], source: eye}
+    voxels:
+      # at is the block's middle: 40 cubes of 0.04 m stand 1.6 m, so 0.8 up.
+      # mesh: true is needed: without it the graphics processor refuses it.
+      cubes:
+        spec: parts/idol.yaml
+        at: [-0.8, 0, 0.8]
+        size: {value: 0.04, unit: m}
+        material: stone
+        mesh: true
+        mesh-smoothing: 0
+        source: eye
+      smoothed:
+        spec: parts/idol.yaml
+        at: [0.8, 0, 0.8]
+        size: {value: 0.04, unit: m}
+        material: stone
+        mesh: true
+        mesh-smoothing: 1
+        source: eye
+    suns:
+      afternoon: {toward: [-4, -7, 8], colour: {srgb_linear: [2.6, 2.43, 2.2]}, source: eye}
+    sky:
+      horizon: {srgb_linear: [0.51, 0.61, 0.70]}
+      zenith: {srgb_linear: [0.28, 0.42, 0.57]}
+      ground: {srgb_linear: [0.23, 0.2, 0.17]}
+      source: eye

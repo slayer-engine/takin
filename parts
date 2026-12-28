@@ -1,0 +1,15 @@
+# the parts of slayer, and after each name the programs build.sh makes from it.
+# what a part is for is in README.md.
+scrith
+typography
+ninjafilm
+manufactory
+assets
+tooling
+lustre
+omnipositor    cmd/omnipositor
+slayer         door/cmd/slayer
+azazel         cmd/azazel
+slash          cmd/slash
+grissom        cmd/grissom
+local-models   cmd/slayer-model

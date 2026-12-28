@@ -1,0 +1,18 @@
+# Paint. The whole picture is painted in watercolour, by a hand named wash.
+# This is a job: it names a set and says how to draw it.
+# Portals, and painting only a part of the picture, need the processor so far,
+# so leave them.
+$schema: https://github.com/janearc/slayer/schemas/job-v1.json
+scene: {set: first.yaml}
+renderer: gpu-native
+film:
+  width: 1600
+  height: 900
+  rays: 4
+  hands:
+    # kind is oil, acrylic, watercolor, gouache, aerosol, ink or grid
+    - name: wash
+      kind: watercolor
+      pigments: {palette: wn-professional-water-colour}
+      profile: {hardness: 0.17, splay: 0.68, density: 0.55, intensity: 0.91, rim: 0.23, tooth: 0.20}
+  stack: [wash]

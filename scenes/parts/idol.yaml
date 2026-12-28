@@ -1,0 +1,15 @@
+# all in cubes, from the corner: x east, y north, z up. 1 to 256 each way.
+dims: [28, 28, 40]
+palette:
+  1: [150, 142, 126]
+  2: [92, 84, 74]
+  3: [70, 96, 52]
+ops: # done in order. fill adds, carve takes away
+  - fill: {box: {min: [5, 5, 0], max: [23, 23, 6]}, paint: 2}
+  - fill: {capsule: {from: [14, 14, 6], to: [14, 14, 18], radius: 8}, paint: 1}
+  - fill: {ellipsoid: {centre: [14, 14, 28], radii: [9, 8, 10]}, paint: 1}
+  - carve: {ellipsoid: {centre: [10, 6, 30], radii: [2, 3, 2.5]}}
+  - carve: {ellipsoid: {centre: [18, 6, 30], radii: [2, 3, 2.5]}}
+  - carve: {box: {min: [10, 4, 21], max: [18, 9, 23]}}
+bands: # paints by height, lowest first
+  - {below: 2, paint: 3}

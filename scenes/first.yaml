@@ -1,0 +1,44 @@
+# The first picture: a street after rain, hung with paper lanterns, and the moon
+# at the end of it.
+#
+#   sh draw.sh dist scenes/first.yaml "a first picture"
+#
+# The street and what hangs over it are two kinds from the catalogue. Change
+# their seeds and it is another street. Every length is in metres.
+$schema: https://github.com/janearc/slayer/schemas/ecosystem-v2.json
+scene:
+  name: lanterns after rain
+  setting: space
+  light: none
+  seed: 1
+  film: {width: 1600, height: 900, rays: 6, wide: 54, exposure: 3.2, print: {knee: 0.7, top: 8, source: eye}}
+  cameras:
+    down-the-street:
+      location: {at: [1.2, -45, 1.55]}
+      orientation: {look_at: [-0.6, 30, 5.4]}
+  recipes:
+    hung: {kind: lashed-street, style: lantern-rows}
+    lane: {kind: street, wetness: 0.8, length: {value: 96, unit: m}}
+  set:
+    things:
+      lanterns: {recipe: hung, seed: 7, complexity: quick, east: 0, north: 0, height: {value: 0, unit: m}}
+      road-1: {recipe: lane, seed: 11, complexity: quick, east: 0, north: -29, height: {value: 0.02, unit: m}}
+      road-2: {recipe: lane, seed: 5, complexity: quick, east: 0, north: 9.6, height: {value: 0.02, unit: m}}
+      road-3: {recipe: lane, seed: 8, complexity: quick, east: 0, north: 48.2, height: {value: 0.02, unit: m}}
+      boat: {kind: fishing-boat, seed: 7, complexity: quick, east: 1, north: 74, height: {value: 0, unit: m}, heading: {value: 64, unit: deg}}
+  world:
+    unit: 1
+    materials:
+      dark: {colour: {srgb_linear: [0.015, 0.016, 0.022]}, source: eye}
+      moonlight: {glow: {srgb_linear: [0.62, 0.50, 0.31]}, source: eye}
+    boxes:
+      ground: {material: dark, middle: [0, 0, -1], size: [900, 900, 2], source: eye}
+    spheres:
+      moon: {material: moonlight, middle: [-7, 420, 50], radius: 30, source: eye}
+    suns:
+      moon: {toward: [-0.02, 1, 0.16], colour: {srgb_linear: [0.10, 0.09, 0.08]}, source: eye}
+    sky:
+      horizon: {srgb_linear: [0.030, 0.022, 0.050]}
+      zenith: {srgb_linear: [0.004, 0.005, 0.014]}
+      ground: {srgb_linear: [0.004, 0.004, 0.008]}
+      source: eye

@@ -1,0 +1,17 @@
+# the releases that build.sh dist takes. they have been built and tried together.
+# the newest of each part may not fit the others yet, for they are released one at
+# a time: manufactory v0.2.2 makes things that slayer v0.2.1 has no words for.
+# tools/move.sh tries the newest of all, and moves these on if they fit.
+scrith v0.2.4
+typography v0.2.0
+ninjafilm v0.2.2
+manufactory v0.2.1
+assets v0.2.1
+tooling v0.2.0
+lustre v0.2.0
+omnipositor v0.2.1
+slayer v0.2.1
+azazel v0.2.0
+slash v0.2.0
+grissom v0.2.0
+local-models v0.2.0

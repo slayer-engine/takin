@@ -1,0 +1,38 @@
+# Things that exist already, from manufactory's catalogue. Look there first.
+# `kind` is a name from `slayer list kinds`. `seed` picks one of its many
+# shapes. `complexity` is hull, clumps, quick or demo, from coarse to fine.
+$schema: https://github.com/janearc/slayer/schemas/ecosystem-v2.json
+scene:
+  name: things from the catalogue
+  setting: space
+  light: none
+  seed: 1
+  film: {width: 1600, height: 900, rays: 4, wide: 40, exposure: 1}
+  cameras:
+    front:
+      location: {at: [0, -17, 2.4]}
+      orientation: {look_at: [0, 0, 2.9]}
+  recipes:
+    # a tree by its botanical name. the names are in manufactory/catalogue/trees.md
+    teak: {plant: {family: seasonal, species: tectona-grandis}}
+  set:
+    things:
+      # east, north and height are in metres. heading turns it, in degrees.
+      tree: {kind: jacaranda, seed: 7, complexity: quick, east: -2.6, north: 1.5}
+      other-tree: {recipe: teak, seed: 4, complexity: quick, east: 7, north: 9}
+      rock: {kind: boulder, seed: 3, complexity: quick, east: 1.6, north: 0.4}
+      drum: {kind: shipping-crate, seed: 2, complexity: quick, east: 3.6, north: 1.2, heading: {value: 25, unit: deg}}
+  world:
+    unit: 1
+    materials:
+      ground: {colour: {srgb_linear: [0.30, 0.34, 0.22]}, source: eye}
+    boxes:
+      # a box's top is its middle plus half its size: this one's is at 0
+      ground: {material: ground, middle: [0, 0, -0.5], size: [200, 200, 1], source: eye}
+    suns:
+      afternoon: {toward: [-4, -6, 8], colour: {srgb_linear: [2.6, 2.4, 2.1]}, source: eye}
+    sky:
+      horizon: {srgb_linear: [0.55, 0.64, 0.72]}
+      zenith: {srgb_linear: [0.22, 0.38, 0.62]}
+      ground: {srgb_linear: [0.2, 0.2, 0.16]}
+      source: eye
