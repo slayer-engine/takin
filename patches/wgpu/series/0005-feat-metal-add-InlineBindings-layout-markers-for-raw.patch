@@ -1,4 +1,4 @@
-From 96c56054dabd6656f87bafdaef98c23a9e84411a Mon Sep 17 00:00:00 2001
+From 002ea172d88f837f88873a42f8022d96b0be0389 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:53:15 -0800
 Subject: [PATCH 5/8] feat(metal): add InlineBindings layout markers for raw
@@ -15,14 +15,14 @@ Subject: [PATCH 5/8] feat(metal): add InlineBindings layout markers for raw
  device_rust.go                           |   3 +
  docs/NATIVE-MSL.md                       |  10 +
  internal/core/error.go                   |   6 +
- internal/device/device_native.go         | 122 ++++++++--
- internal/device/native_msl_test.go       | 276 ++++++++++++++++++++++-
+ internal/device/device_native.go         | 129 +++++++-
+ internal/device/native_msl_test.go       | 361 ++++++++++++++++++++++-
  internal/hal/descriptor.go               |   5 +
- internal/resource/bind_native.go         |  60 ++++-
+ internal/resource/bind_native.go         |  60 +++-
  tools/apigolden/testdata/api_rust.txt    |   1 +
  tools/apigolden/testdata/api_wasm.txt    |   1 +
  tools/apigolden/testdata/api_windows.txt |   1 +
- 17 files changed, 507 insertions(+), 28 deletions(-)
+ 17 files changed, 595 insertions(+), 32 deletions(-)
 
 diff --git a/descriptor.go b/descriptor.go
 index 275a8ca..b80de8d 100644
@@ -230,7 +230,7 @@ index c58f27a..a41b73d 100644
  		return fmt.Sprintf("compute pipeline %q: unknown error", label)
  	}
 diff --git a/internal/device/device_native.go b/internal/device/device_native.go
-index 201be59..74a4e08 100644
+index 7cdd6c3..047224f 100644
 --- a/internal/device/device_native.go
 +++ b/internal/device/device_native.go
 @@ -756,6 +756,15 @@ func (d *Device) createBindGroupLayout(halDesc *hal.BindGroupLayoutDescriptor, r
@@ -385,8 +385,8 @@ index 201be59..74a4e08 100644
 +		if entry.Buffer == nil {
 +			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must be a placeholder buffer entry", desc.Label, binding)
 +		}
-+		if entry.Visibility&gputypes.ShaderStageCompute == 0 {
-+			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must be compute-visible", desc.Label, binding)
++		if entry.Visibility != gputypes.ShaderStageCompute {
++			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must have compute-only visibility", desc.Label, binding)
 +		}
 +		if entry.Buffer.HasDynamicOffset {
 +			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must not have a dynamic offset", desc.Label, binding)
@@ -398,7 +398,21 @@ index 201be59..74a4e08 100644
  // validateBindGroupAccelerationStructures checks acceleration structure
  // entries against their layout entries, the device and its features.
  //
-@@ -1632,6 +1708,20 @@ func makeLateSizedBufferGroups(
+@@ -1527,6 +1603,13 @@ func (d *Device) internalRenderPipelineRef(label string, halDevice hal.Device, h
+ // and the fragment stage to the overrides of each stage's entry point, as
+ // validateComputeShader does for compute.
+ func validateRenderStageOverrides(halDesc *hal.RenderPipelineDescriptor, extras RenderPipelineExtras) error {
++	if layoutUsesInlineBindings(extras.Layout) {
++		return &core.CreateRenderPipelineError{
++			Kind:  core.CreateRenderPipelineErrorRawMSLUnsupported,
++			Label: halDesc.Label,
++			Stage: "layout",
++		}
++	}
+ 	if extras.VertexModule.IsRawMSL() {
+ 		return &core.CreateRenderPipelineError{
+ 			Kind:  core.CreateRenderPipelineErrorRawMSLUnsupported,
+@@ -1632,6 +1715,20 @@ func makeLateSizedBufferGroups(
  	return groups
  }
  
@@ -419,7 +433,7 @@ index 201be59..74a4e08 100644
  // rawMSLShaderBindingSizes maps the Metal reflection's bufferDataSize values
  // of a raw MSL compute pipeline to (group, binding) pairs. Slot numbering lives
  // in the Metal backend's mslmap stage layout, which the pipeline exposes by
-@@ -1646,7 +1736,7 @@ func rawMSLShaderBindingSizes(native hal.ComputePipelineNative, layouts []*resou
+@@ -1646,7 +1743,7 @@ func rawMSLShaderBindingSizes(native hal.ComputePipelineNative, layouts []*resou
  			continue
  		}
  		for _, entry := range bgl.Entries() {
@@ -428,7 +442,7 @@ index 201be59..74a4e08 100644
  				continue
  			}
  			if size, ok := native.BufferDataSize(uint32(groupIdx), entry.Binding); ok {
-@@ -1739,6 +1829,12 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
+@@ -1768,6 +1865,12 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
  	if err := d.validateComputeShader(halDesc, module); err != nil {
  		return nil, err
  	}
@@ -442,7 +456,7 @@ index 201be59..74a4e08 100644
  	if !d.beginChildCreation() {
  		return nil, core.ErrReleased
 diff --git a/internal/device/native_msl_test.go b/internal/device/native_msl_test.go
-index 8cd50f8..3583f98 100644
+index 052a6a3..ac00ec1 100644
 --- a/internal/device/native_msl_test.go
 +++ b/internal/device/native_msl_test.go
 @@ -15,9 +15,53 @@ import (
@@ -756,6 +770,99 @@ index 8cd50f8..3583f98 100644
  }
  
  func TestCreateShaderModuleRawMSLRequiresNativeBackend(t *testing.T) {
+@@ -153,11 +413,88 @@ func TestValidateRawMSLMinBindingSizes(t *testing.T) {
+ 			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{MinBindingSize: 16}},
+ 		}),
+ 	}
+-	err := validateRawMSLMinBindingSizes("small", sizes, undersized)
+-	if err == nil {
++	if err := validateRawMSLMinBindingSizes("small", sizes, undersized); err == nil {
+ 		t.Fatal("undersized nonzero MinBindingSize should fail")
+-	}
+-	if !strings.Contains(err.Error(), "MinBindingSize 16") || !strings.Contains(err.Error(), "64") {
++	} else if !strings.Contains(err.Error(), "MinBindingSize 16") || !strings.Contains(err.Error(), "64") {
+ 		t.Errorf("error = %v, want MinBindingSize 16 vs reflected 64", err)
+ 	}
+ }
++
++func TestInlineBindingsRejectCombinedVisibilityAndRenderLayout(t *testing.T) {
++	for _, vis := range []gputypes.ShaderStages{
++		gputypes.ShaderStageCompute | gputypes.ShaderStageFragment,
++		gputypes.ShaderStageCompute | gputypes.ShaderStageVertex,
++	} {
++		err := validateBindGroupLayoutInlineBindings(&hal.BindGroupLayoutDescriptor{
++			Label: "combined",
++			Entries: []gputypes.BindGroupLayoutEntry{
++				{Binding: 0, Visibility: vis, Buffer: &gputypes.BufferBindingLayout{}},
++			},
++			InlineBindings: []uint32{0},
++		})
++		if err == nil || !strings.Contains(err.Error(), "compute-only") {
++			t.Errorf("visibility %v: got %v, want compute-only error", vis, err)
++		}
++	}
++
++	bgl := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++	})
++	bgl.SetInlineBindings([]uint32{0})
++	pl := resource.NewPipelineLayout(nil, nil, 1, []*resource.BindGroupLayout{bgl}, nil)
++	plain := resource.NewShaderModule(nil, nil, nil, valid.ModuleInfo{})
++	err := validateRenderStageOverrides(&hal.RenderPipelineDescriptor{Label: "rp"}, RenderPipelineExtras{
++		VertexModule: plain,
++		Layout:       pl,
++	})
++	var rpErr *core.CreateRenderPipelineError
++	if !errors.As(err, &rpErr) || rpErr.Kind != core.CreateRenderPipelineErrorRawMSLUnsupported {
++		t.Fatalf("render pipeline with inline layout: got %v, want RawMSLUnsupported", err)
++	}
++}
++
++type cleanupTrackingHALDevice struct {
++	testHALDevice
++	pipeline  hal.ComputePipeline
++	destroyed int
++}
++
++func (d *cleanupTrackingHALDevice) SupportsNativeMSL() bool { return true }
++func (d *cleanupTrackingHALDevice) CreateComputePipeline(*hal.ComputePipelineDescriptor) (hal.ComputePipeline, error) {
++	return d.pipeline, nil
++}
++func (d *cleanupTrackingHALDevice) DestroyComputePipeline(hal.ComputePipeline) { d.destroyed++ }
++
++func TestCreateComputePipelineUndersizedMinBindingSizeCleansUp(t *testing.T) {
++	halDev := &cleanupTrackingHALDevice{
++		pipeline: &nativeReflectionPipeline{sizes: map[[2]uint32]uint64{{0, 0}: 64}},
++	}
++	adapter := &core.Adapter{DownlevelCapabilities: gputypes.DownlevelCapabilities{
++		Flags: gputypes.DownlevelFlagsComputeShaders,
++	}}
++	coreDev := core.NewDevice(halDev, adapter, 0, gputypes.DefaultLimits(), "cleanup-test")
++	q := queue.New(&testHALQueue{}, nil)
++	d := New(coreDev, q, nil)
++	q.SetDevice(d)
++
++	bgl := resource.NewBindGroupLayout(nil, d, []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{MinBindingSize: 16}},
++	})
++	plRef := core.NewResourceRef("pl", nil)
++	pl := resource.NewPipelineLayout(nil, d, 1, []*resource.BindGroupLayout{bgl}, plRef)
++	mod := resource.NewShaderModule(nil, d, nil, valid.ModuleInfo{})
++	mod.SetRawMSL(true)
++
++	_, err := d.CreateComputePipeline(&hal.ComputePipelineDescriptor{
++		Label:   "undersized",
++		Compute: hal.ComputeState{Module: &nativeReflectionPipeline{}, EntryPoint: "main"},
++	}, mod, pl)
++	if err == nil || !strings.Contains(err.Error(), "MinBindingSize 16") {
++		t.Fatalf("got %v, want MinBindingSize 16 error", err)
++	}
++	if halDev.destroyed != 1 {
++		t.Fatalf("DestroyComputePipeline calls = %d, want 1", halDev.destroyed)
++	}
++	// Release must not hang (proves endChildCreation ran).
++	d.Release()
++}
 diff --git a/internal/hal/descriptor.go b/internal/hal/descriptor.go
 index b326260..685c287 100644
 --- a/internal/hal/descriptor.go

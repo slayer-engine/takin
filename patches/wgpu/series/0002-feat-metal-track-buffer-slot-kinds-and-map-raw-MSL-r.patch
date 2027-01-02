@@ -1,18 +1,18 @@
-From 833119e09a5ebd79d308b0692bc549967a61bbdf Mon Sep 17 00:00:00 2001
+From e26d525202a8f095eb97efab1c3acde181349fed Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:50:01 -0800
 Subject: [PATCH 2/8] feat(metal): track buffer slot kinds and map raw MSL
  reflection
 
 ---
- internal/hal/metal/device.go          | 119 +++++++++++++++++
+ internal/hal/metal/device.go          | 136 +++++++++++++++++
  internal/hal/metal/mslmap/layout.go   |  28 +++-
- internal/hal/metal/native_msl_test.go | 176 ++++++++++++++++++++++++++
- 3 files changed, 320 insertions(+), 3 deletions(-)
+ internal/hal/metal/native_msl_test.go | 206 ++++++++++++++++++++++++++
+ 3 files changed, 367 insertions(+), 3 deletions(-)
  create mode 100644 internal/hal/metal/native_msl_test.go
 
 diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
-index 044e5ef..527fcf6 100644
+index 044e5ef..d9d1a08 100644
 --- a/internal/hal/metal/device.go
 +++ b/internal/hal/metal/device.go
 @@ -8,6 +8,7 @@ package metal
@@ -38,7 +38,7 @@ index 044e5ef..527fcf6 100644
  // maxCommandBuffers is the maximum number of uncompleted command buffers the
  // device's command queue may have outstanding. The queue is created from an
  // MTLCommandQueueDescriptor that sets it (the value of Rust wgpu-hal's
-@@ -1253,6 +1262,116 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal
+@@ -1253,6 +1262,133 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal
  	}, nil
  }
  
@@ -76,26 +76,43 @@ index 044e5ef..527fcf6 100644
 +			continue
 +		}
 +		typ := MsgSendUint(binding, Sel("type"))
-+		switch typ {
-+		case mtlBindingTypeBuffer:
-+			index := uint32(MsgSendUint(binding, Sel("index")))
-+			if out.bufferDataSizes == nil {
-+				out.bufferDataSizes = make(map[uint32]uint64)
-+			}
-+			out.bufferDataSizes[index] = uint64(MsgSendUint(binding, Sel("bufferDataSize")))
-+			if out.declaredBufferSlots == nil {
-+				out.declaredBufferSlots = make(map[uint32]struct{})
-+			}
-+			out.declaredBufferSlots[index] = struct{}{}
-+		case mtlBindingTypePrimitiveAS, mtlBindingTypeInstanceAS:
-+			index := uint32(MsgSendUint(binding, Sel("index")))
-+			if out.declaredASSlots == nil {
-+				out.declaredASSlots = make(map[uint32]struct{})
-+			}
-+			out.declaredASSlots[index] = struct{}{}
++		index := uint32(MsgSendUint(binding, Sel("index")))
++		var dataSize uint64
++		if typ == mtlBindingTypeBuffer {
++			dataSize = uint64(MsgSendUint(binding, Sel("bufferDataSize")))
++		}
++		if err := recordRawMSLReflectionBinding(&out, typ, index, dataSize); err != nil {
++			return rawMSLReflection{}, err
 +		}
 +	}
 +	return out, nil
++}
++
++// recordRawMSLReflectionBinding records one reflected Metal binding into out.
++// The raw MSL seam supports only buffer and acceleration structure bindings;
++// textures, samplers, and any other reflected resource categories are refused
++// explicitly rather than silently dropped.
++func recordRawMSLReflectionBinding(out *rawMSLReflection, typ uint, index uint32, bufferDataSize uint64) error {
++	switch typ {
++	case mtlBindingTypeBuffer:
++		if out.bufferDataSizes == nil {
++			out.bufferDataSizes = make(map[uint32]uint64)
++		}
++		out.bufferDataSizes[index] = bufferDataSize
++		if out.declaredBufferSlots == nil {
++			out.declaredBufferSlots = make(map[uint32]struct{})
++		}
++		out.declaredBufferSlots[index] = struct{}{}
++		return nil
++	case mtlBindingTypePrimitiveAS, mtlBindingTypeInstanceAS:
++		if out.declaredASSlots == nil {
++			out.declaredASSlots = make(map[uint32]struct{})
++		}
++		out.declaredASSlots[index] = struct{}{}
++		return nil
++	default:
++		return fmt.Errorf("metal: raw MSL reflection: unsupported binding type %d at index %d (only buffer and acceleration structure bindings are supported)", typ, index)
++	}
 +}
 +
 +// mapRawMSLReflection maps reflection sizes and declared slots to the pipeline
@@ -215,10 +232,10 @@ index 0d7b077..b9387d1 100644
  			}
 diff --git a/internal/hal/metal/native_msl_test.go b/internal/hal/metal/native_msl_test.go
 new file mode 100644
-index 0000000..86f1a73
+index 0000000..dc019ad
 --- /dev/null
 +++ b/internal/hal/metal/native_msl_test.go
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,206 @@
 +// Copyright 2026 The GoGPU Authors
 +// SPDX-License-Identifier: MIT
 +
@@ -393,5 +410,35 @@ index 0000000..86f1a73
 +		declaredBufferSlots: map[uint32]struct{}{0: {}},
 +	}); err == nil {
 +		t.Error("nil layout with declared buffer should error")
++	}
++}
++
++func TestRecordRawMSLReflectionBindingRejectsUnsupportedTypes(t *testing.T) {
++	var out rawMSLReflection
++	if err := recordRawMSLReflectionBinding(&out, mtlBindingTypeBuffer, 0, 32); err != nil {
++		t.Fatalf("buffer binding rejected: %v", err)
++	}
++	if err := recordRawMSLReflectionBinding(&out, mtlBindingTypePrimitiveAS, 1, 0); err != nil {
++		t.Fatalf("primitive AS binding rejected: %v", err)
++	}
++	if err := recordRawMSLReflectionBinding(&out, mtlBindingTypeInstanceAS, 2, 0); err != nil {
++		t.Fatalf("instance AS binding rejected: %v", err)
++	}
++	if out.bufferDataSizes[0] != 32 {
++		t.Fatalf("bufferDataSizes[0] = %d, want 32", out.bufferDataSizes[0])
++	}
++	for _, tc := range []struct {
++		name string
++		typ  uint
++	}{
++		{"texture", 2},
++		{"sampler", 3},
++		{"unknown", 99},
++	} {
++		if err := recordRawMSLReflectionBinding(&out, tc.typ, 4, 0); err == nil {
++			t.Errorf("%s binding (type %d) should be rejected", tc.name, tc.typ)
++		} else if !strings.Contains(err.Error(), "unsupported binding type") {
++			t.Errorf("%s error = %v, want unsupported binding type", tc.name, err)
++		}
 +	}
 +}

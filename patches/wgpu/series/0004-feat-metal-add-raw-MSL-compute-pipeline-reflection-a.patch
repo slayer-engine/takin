@@ -1,4 +1,4 @@
-From b6db61bbd389470227ec78b16fe48c466232256e Mon Sep 17 00:00:00 2001
+From c619fc8753506aa9174bd31e975b5071c43cabdd Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:52:42 -0800
 Subject: [PATCH 4/8] feat(metal): add raw MSL compute pipeline reflection and
@@ -16,8 +16,8 @@ Subject: [PATCH 4/8] feat(metal): add raw MSL compute pipeline reflection and
  device_rust.go                           |  3 +
  docs/ARCHITECTURE.md                     |  1 +
  docs/NATIVE-MSL.md                       | 43 ++++++++++++
- internal/device/device_native.go         | 36 +++++++++-
- internal/device/native_msl_test.go       | 53 +++++++++++++++
+ internal/device/device_native.go         | 84 ++++++++++++++++++++++-
+ internal/device/native_msl_test.go       | 81 ++++++++++++++++++++++
  internal/hal/metal/device.go             | 87 ++++++++++++++++++++++++
  internal/hal/metal/resource.go           | 52 ++++++++++++++
  internal/hal/resource.go                 | 20 ++++++
@@ -32,7 +32,7 @@ Subject: [PATCH 4/8] feat(metal): add raw MSL compute pipeline reflection and
  tools/apigolden/testdata/api_rust.txt    |  6 ++
  tools/apigolden/testdata/api_wasm.txt    |  6 ++
  tools/apigolden/testdata/api_windows.txt |  6 ++
- 27 files changed, 644 insertions(+), 2 deletions(-)
+ 27 files changed, 720 insertions(+), 2 deletions(-)
  create mode 100644 docs/NATIVE-MSL.md
  create mode 100644 internal/pipeline/native_msl_test.go
  create mode 100644 native_msl_pipeline_test.go
@@ -240,10 +240,10 @@ index 0000000..6a97e3b
 +arithmetic; `MetalBufferSlot` exposes the actual mapping, and reflection sizes
 +feed late-sized buffer validation by `(group, binding)`.
 diff --git a/internal/device/device_native.go b/internal/device/device_native.go
-index 45c6701..201be59 100644
+index 45c6701..7cdd6c3 100644
 --- a/internal/device/device_native.go
 +++ b/internal/device/device_native.go
-@@ -1632,6 +1632,34 @@ func makeLateSizedBufferGroups(
+@@ -1632,6 +1632,63 @@ func makeLateSizedBufferGroups(
  	return groups
  }
  
@@ -275,10 +275,39 @@ index 45c6701..201be59 100644
 +	return sizes
 +}
 +
++// validateRawMSLMinBindingSizes checks that every buffer layout entry with an
++// explicit nonzero MinBindingSize is at least as large as the Metal reflection
++// bufferDataSize. Entries with MinBindingSize == 0 are validated late at
++// dispatch time by makeLateSizedBufferGroups.
++func validateRawMSLMinBindingSizes(label string, shaderSizes map[ir.ResourceBinding]uint64, layouts []*resource.BindGroupLayout) error {
++	for groupIdx, bgl := range layouts {
++		if bgl == nil {
++			continue
++		}
++		for _, entry := range bgl.Entries() {
++			if entry.Buffer == nil || entry.Buffer.MinBindingSize == 0 {
++				continue
++			}
++			rb := ir.ResourceBinding{Group: uint32(groupIdx), Binding: entry.Binding}
++			if reflected, ok := shaderSizes[rb]; ok && entry.Buffer.MinBindingSize < reflected {
++				return &core.CreateComputePipelineError{
++					Kind:  core.CreateComputePipelineErrorHAL,
++					Label: label,
++					HALError: fmt.Errorf(
++						"group %d binding %d: layout MinBindingSize %d is smaller than reflected raw MSL bufferDataSize %d",
++						groupIdx, entry.Binding, entry.Buffer.MinBindingSize, reflected,
++					),
++				}
++			}
++		}
++	}
++	return nil
++}
++
  // renderPipelineTargets returns the attachment configuration a render
  // pipeline renders to and whether it writes depth or stencil.
  // Matches Rust wgpu-core Device::create_render_pipeline (pass_context and
-@@ -1735,8 +1763,14 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
+@@ -1735,8 +1792,33 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
  		bgLayouts = layout.BindGroupLayouts()
  	}
  
@@ -287,15 +316,34 @@ index 45c6701..201be59 100644
 +	// naga IR; their sizes come from the Metal pipeline reflection instead.
  	shaderBindingSizes := module.BindingSizes(ir.StageCompute, halDesc.Compute.EntryPoint)
 +	if module.IsRawMSL() {
-+		if native, ok := halPipeline.(hal.ComputePipelineNative); ok {
-+			shaderBindingSizes = rawMSLShaderBindingSizes(native, bgLayouts)
++		native, ok := halPipeline.(hal.ComputePipelineNative)
++		if !ok || !native.NativeMSL() {
++			halDevice.DestroyComputePipeline(halPipeline)
++			if layoutRef != nil {
++				layoutRef.Drop()
++			}
++			d.endChildCreation()
++			return nil, &core.CreateComputePipelineError{
++				Kind:     core.CreateComputePipelineErrorHAL,
++				Label:    halDesc.Label,
++				HALError: fmt.Errorf("raw MSL compute pipeline did not expose native reflection"),
++			}
++		}
++		shaderBindingSizes = rawMSLShaderBindingSizes(native, bgLayouts)
++		if err := validateRawMSLMinBindingSizes(halDesc.Label, shaderBindingSizes, bgLayouts); err != nil {
++			halDevice.DestroyComputePipeline(halPipeline)
++			if layoutRef != nil {
++				layoutRef.Drop()
++			}
++			d.endChildCreation()
++			return nil, err
 +		}
 +	}
  
  	lateGroups := makeLateSizedBufferGroups(shaderBindingSizes, bgLayouts)
  
 diff --git a/internal/device/native_msl_test.go b/internal/device/native_msl_test.go
-index 1120541..8cd50f8 100644
+index 1120541..052a6a3 100644
 --- a/internal/device/native_msl_test.go
 +++ b/internal/device/native_msl_test.go
 @@ -10,12 +10,65 @@ import (
@@ -364,8 +412,40 @@ index 1120541..8cd50f8 100644
  func TestCreateShaderModuleRawMSLRequiresNativeBackend(t *testing.T) {
  	d := newTestDevice(nil)
  	_, err := d.CreateShaderModule(&hal.ShaderModuleDescriptor{
+@@ -80,3 +133,31 @@ func TestValidateComputeShaderRawMSL(t *testing.T) {
+ 		t.Fatalf("error = %v, want PipelineConstants", err)
+ 	}
+ }
++
++func TestValidateRawMSLMinBindingSizes(t *testing.T) {
++	layouts := []*resource.BindGroupLayout{
++		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
++			{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{MinBindingSize: 0}},
++			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{MinBindingSize: 64}},
++		}),
++	}
++	sizes := map[ir.ResourceBinding]uint64{
++		{Group: 0, Binding: 0}: 128,
++		{Group: 0, Binding: 1}: 64,
++	}
++	if err := validateRawMSLMinBindingSizes("ok", sizes, layouts); err != nil {
++		t.Fatalf("exact/zero MinBindingSize rejected: %v", err)
++	}
++	undersized := []*resource.BindGroupLayout{
++		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
++			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{MinBindingSize: 16}},
++		}),
++	}
++	err := validateRawMSLMinBindingSizes("small", sizes, undersized)
++	if err == nil {
++		t.Fatal("undersized nonzero MinBindingSize should fail")
++	}
++	if !strings.Contains(err.Error(), "MinBindingSize 16") || !strings.Contains(err.Error(), "64") {
++		t.Errorf("error = %v, want MinBindingSize 16 vs reflected 64", err)
++	}
++}
 diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
-index 5e171c6..e97245c 100644
+index eb04e72..3b6e8b7 100644
 --- a/internal/hal/metal/device.go
 +++ b/internal/hal/metal/device.go
 @@ -1221,6 +1221,9 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal

@@ -1,4 +1,4 @@
-From d7fb63e5e22ae48a1916138cdff1550ef0d15e9a Mon Sep 17 00:00:00 2001
+From 66c0101e966b7364df1ca5e99ddf8b091466a7e1 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:49:04 -0800
 Subject: [PATCH 1/8] feat(metal): map acceleration structure preference flags

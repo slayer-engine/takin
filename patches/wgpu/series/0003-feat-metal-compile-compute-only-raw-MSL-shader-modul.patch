@@ -1,4 +1,4 @@
-From 693ce44b49d127619a1999294a7a063aeb430d90 Mon Sep 17 00:00:00 2001
+From 67af428ed935bd90b5e491bdadf2d8e0a3874802 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:51:23 -0800
 Subject: [PATCH 3/8] feat(metal): compile compute-only raw MSL shader modules
@@ -421,7 +421,7 @@ index 852def8..39771eb 100644
  	if desc.Source.WGSL != "" || len(desc.Source.SPIRV) > 0 {
  		irModule, err := shaderir.LowerDescriptor(desc)
 diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
-index 527fcf6..5e171c6 100644
+index d9d1a08..eb04e72 100644
 --- a/internal/hal/metal/device.go
 +++ b/internal/hal/metal/device.go
 @@ -37,6 +37,9 @@ const (
@@ -518,7 +518,7 @@ index 02e583c..eab782f 100644
 +	return library, errorPtr
 +}
 diff --git a/internal/hal/metal/native_msl_test.go b/internal/hal/metal/native_msl_test.go
-index 86f1a73..14d1ae1 100644
+index dc019ad..8cd1698 100644
 --- a/internal/hal/metal/native_msl_test.go
 +++ b/internal/hal/metal/native_msl_test.go
 @@ -43,6 +43,18 @@ func asEntry(binding uint32) gputypes.BindGroupLayoutEntry {

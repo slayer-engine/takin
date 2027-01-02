@@ -1,4 +1,4 @@
-From 29e14280d6dbf2867a76b6cc97dc5233d6e56e70 Mon Sep 17 00:00:00 2001
+From 5fed09db0f263509e512fe09f4753980783f5a32 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:55:02 -0800
 Subject: [PATCH 7/8] feat(metal): add inline byte state and HAL encoding for

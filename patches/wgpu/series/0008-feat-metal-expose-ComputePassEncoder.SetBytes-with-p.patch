@@ -1,4 +1,4 @@
-From dc6bb435afe88e841c5bb3b25e9bb5609d0ff438 Mon Sep 17 00:00:00 2001
+From 3815776c3e29b6b15883b9a035d997b5aa5a1acb Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:55:29 -0800
 Subject: [PATCH 8/8] feat(metal): expose ComputePassEncoder.SetBytes with

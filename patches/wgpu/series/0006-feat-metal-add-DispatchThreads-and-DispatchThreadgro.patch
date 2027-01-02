@@ -1,4 +1,4 @@
-From ba7cce3441b312ba8ccd03925e8df085162858b6 Mon Sep 17 00:00:00 2001
+From 565e9916bd1df3176a11c59749daa0a097055bc9 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:54:32 -0800
 Subject: [PATCH 6/8] feat(metal): add DispatchThreads and DispatchThreadgroups
