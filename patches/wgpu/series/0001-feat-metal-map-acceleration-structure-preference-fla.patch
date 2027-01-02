@@ -1,0 +1,271 @@
+From d7fb63e5e22ae48a1916138cdff1550ef0d15e9a Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:49:04 -0800
+Subject: [PATCH 1/8] feat(metal): map acceleration structure preference flags
+
+---
+ internal/hal/metal/device.go                | 13 ++-
+ internal/hal/metal/raytracing.go            | 63 ++++++++++---
+ internal/hal/metal/raytracing_usage_test.go | 98 +++++++++++++++++++++
+ internal/hal/metal/types.go                 |  1 +
+ 4 files changed, 160 insertions(+), 15 deletions(-)
+ create mode 100644 internal/hal/metal/raytracing_usage_test.go
+
+diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
+index ef595df..044e5ef 100644
+--- a/internal/hal/metal/device.go
++++ b/internal/hal/metal/device.go
+@@ -60,8 +60,12 @@ type Device struct {
+ 	// hasUnifiedMemory=true but are NOT Apple GPU family and do not support
+ 	// MTLStorageModeShared for multisample textures. This field drives texture
+ 	// storage mode selection instead of hasUnifiedMemory.
+-	isAppleGPU      bool
+-	icbTranslatorMu sync.Mutex
++	isAppleGPU bool
++	// supportsMetal4ASPrefs caches whether macOS/iOS 26+ and MTLGPUFamilyMetal4
++	// are present so acceleration structure size/build descriptors avoid repeated
++	// OS version and family FFI queries.
++	supportsMetal4ASPrefs bool
++	icbTranslatorMu       sync.Mutex
+ 	// asFence orders acceleration structure builds and the passes that trace
+ 	// them (see waitAccelerationStructureFence); zero without ray tracing.
+ 	asFence ID // id<MTLFence>
+@@ -139,8 +143,9 @@ func newDevice(adapter *Adapter) (*Device, error) {
+ 		commandQueue:        queue,
+ 		adapter:             adapter,
+ 		cmdBudget:           newCommandBudget(maxCommandBuffers),
+-		hasUnifiedMemory:    hasUMA,
+-		isAppleGPU:          isApple,
++		hasUnifiedMemory:      hasUMA,
++		isAppleGPU:            isApple,
++		supportsMetal4ASPrefs: metal4AccelerationPreferences(operatingSystemVersion().Major, DeviceSupportsFamily(adapter.raw, MTLGPUFamilyMetal4)),
+ 	}, nil
+ }
+ 
+diff --git a/internal/hal/metal/raytracing.go b/internal/hal/metal/raytracing.go
+index a4b8c1a..0f1c890 100644
+--- a/internal/hal/metal/raytracing.go
++++ b/internal/hal/metal/raytracing.go
+@@ -58,8 +58,55 @@ const (
+ 	MTLAccelerationStructureUsageRefit           MTLAccelerationStructureUsage = 1 << 0
+ 	MTLAccelerationStructureUsagePreferFastBuild MTLAccelerationStructureUsage = 1 << 1
+ 	MTLAccelerationStructureUsageExtendedLimits  MTLAccelerationStructureUsage = 1 << 2
++	// PreferFastIntersection and MinimizeMemory are defined in macOS/iOS 26
++	// (MTLAccelerationStructure.h:71,77) and can only be set where Metal 4
++	// supports them.
++	MTLAccelerationStructureUsagePreferFastIntersection MTLAccelerationStructureUsage = 1 << 4
++	MTLAccelerationStructureUsageMinimizeMemory         MTLAccelerationStructureUsage = 1 << 5
+ )
+ 
++// metal4AccelerationPreferencesOSMajor is the first OS major version whose
++// Metal defines the Metal 4 acceleration structure usage preferences.
++const metal4AccelerationPreferencesOSMajor = 26
++
++// accelerationStructureUsage maps public acceleration structure flags to
++// Metal usage bits. The Metal 4 preferences are only included when modern.
++func accelerationStructureUsage(flags gputypes.AccelerationStructureFlags,
++	modern bool) MTLAccelerationStructureUsage {
++	var usage MTLAccelerationStructureUsage
++	if flags&gputypes.ASFlagAllowUpdate != 0 {
++		usage |= MTLAccelerationStructureUsageRefit
++	}
++	if flags&gputypes.ASFlagPreferFastBuild != 0 {
++		usage |= MTLAccelerationStructureUsagePreferFastBuild
++	}
++	if !modern {
++		return usage
++	}
++	if flags&gputypes.ASFlagPreferFastTrace != 0 {
++		usage |= MTLAccelerationStructureUsagePreferFastIntersection
++	}
++	if flags&gputypes.ASFlagLowMemory != 0 {
++		usage |= MTLAccelerationStructureUsageMinimizeMemory
++	}
++	return usage
++}
++
++// metal4AccelerationPreferences reports whether the OS and GPU family accept
++// the Metal 4 acceleration structure usage preferences.
++func metal4AccelerationPreferences(osMajor int, metal4 bool) bool {
++	return osMajor >= metal4AccelerationPreferencesOSMajor && metal4
++}
++
++// supportsMetal4AccelerationPreferences reports whether this device and
++// system accept the Metal 4 acceleration structure usage preferences.
++func (d *Device) supportsMetal4AccelerationPreferences() bool {
++	if d == nil || d.raw == 0 {
++		return false
++	}
++	return d.supportsMetal4ASPrefs
++}
++
+ // mtlMatrixLayoutRowMajor is MTLMatrixLayoutRowMajor (macOS 15, iOS 18).
+ const mtlMatrixLayoutRowMajor = 1
+ 
+@@ -126,7 +173,7 @@ func (d *Device) getAccelerationStructureBuildSizes(desc *hal.GetAccelerationStr
+ 	pool := NewAutoreleasePool()
+ 	defer pool.Drain()
+ 
+-	mtlDesc := mapAccelerationStructureDescriptor(d.sizeQueryEntries(desc.Entries), desc.Flags)
++	mtlDesc := mapAccelerationStructureDescriptor(d.sizeQueryEntries(desc.Entries), desc.Flags, d.supportsMetal4AccelerationPreferences())
+ 	if mtlDesc == 0 {
+ 		return hal.AccelerationStructureBuildSizes{}
+ 	}
+@@ -187,7 +234,7 @@ var mtlASSizesType = mtlSizeType // same layout: 3 x uint64
+ // The caller owns the returned ID and must Release it.
+ //
+ // Reference: Rust wgpu-hal metal/conv.rs:379-494.
+-func mapAccelerationStructureDescriptor(entries *hal.AccelerationStructureEntries, flags gputypes.AccelerationStructureFlags) ID {
++func mapAccelerationStructureDescriptor(entries *hal.AccelerationStructureEntries, flags gputypes.AccelerationStructureFlags, modern bool) ID {
+ 	var mtlDesc ID
+ 
+ 	switch {
+@@ -205,14 +252,7 @@ func mapAccelerationStructureDescriptor(entries *hal.AccelerationStructureEntrie
+ 		return 0
+ 	}
+ 
+-	// Map build flags → MTLAccelerationStructureUsage.
+-	var usage MTLAccelerationStructureUsage
+-	if flags&gputypes.ASFlagAllowUpdate != 0 {
+-		usage |= MTLAccelerationStructureUsageRefit
+-	}
+-	if flags&gputypes.ASFlagPreferFastBuild != 0 {
+-		usage |= MTLAccelerationStructureUsagePreferFastBuild
+-	}
++	usage := accelerationStructureUsage(flags, modern)
+ 	_ = MsgSend(mtlDesc, Sel("setUsage:"), uintptr(usage))
+ 
+ 	return mtlDesc
+@@ -601,6 +641,7 @@ func (e *CommandEncoder) buildAccelerationStructures(descriptors []hal.BuildAcce
+ 	pool := NewAutoreleasePool()
+ 	defer pool.Drain()
+ 
++	modern := e.device != nil && e.device.supportsMetal4AccelerationPreferences()
+ 	for i := range descriptors {
+ 		desc := &descriptors[i]
+ 		if desc.Entries == nil || desc.DestinationAccelerationStructure == nil {
+@@ -612,7 +653,7 @@ func (e *CommandEncoder) buildAccelerationStructures(descriptors []hal.BuildAcce
+ 			continue
+ 		}
+ 
+-		mtlDesc := mapAccelerationStructureDescriptor(desc.Entries, desc.Flags)
++		mtlDesc := mapAccelerationStructureDescriptor(desc.Entries, desc.Flags, modern)
+ 		if mtlDesc == 0 {
+ 			continue
+ 		}
+diff --git a/internal/hal/metal/raytracing_usage_test.go b/internal/hal/metal/raytracing_usage_test.go
+new file mode 100644
+index 0000000..c0a73a4
+--- /dev/null
++++ b/internal/hal/metal/raytracing_usage_test.go
+@@ -0,0 +1,98 @@
++// Copyright 2027 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++//go:build darwin && !(js && wasm)
++
++package metal
++
++import (
++	"testing"
++
++	"github.com/gogpu/gputypes"
++)
++
++// TestAccelerationStructureUsageMapsPolicyFlags pins which Metal usage bits
++// each public acceleration structure flag sets. The Metal 4 preferences
++// (PreferFastTrace and LowMemory) are only offered where the system and device
++// support them.
++func TestAccelerationStructureUsageMapsPolicyFlags(t *testing.T) {
++	cases := []struct {
++		name   string
++		flags  gputypes.AccelerationStructureFlags
++		modern bool
++		want   MTLAccelerationStructureUsage
++	}{
++		{"none", 0, true, MTLAccelerationStructureUsageNone},
++		{"update", gputypes.ASFlagAllowUpdate, true, MTLAccelerationStructureUsageRefit},
++		{"fast build", gputypes.ASFlagPreferFastBuild, true, MTLAccelerationStructureUsagePreferFastBuild},
++		{"fast trace modern", gputypes.ASFlagPreferFastTrace, true, MTLAccelerationStructureUsagePreferFastIntersection},
++		{"low memory modern", gputypes.ASFlagLowMemory, true, MTLAccelerationStructureUsageMinimizeMemory},
++		{
++			"all supported",
++			gputypes.ASFlagAllowUpdate | gputypes.ASFlagPreferFastBuild |
++				gputypes.ASFlagPreferFastTrace | gputypes.ASFlagLowMemory,
++			true,
++			MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild |
++				MTLAccelerationStructureUsagePreferFastIntersection | MTLAccelerationStructureUsageMinimizeMemory,
++		},
++		{"unknown flag ignored", gputypes.ASFlagAllowCompaction, true, MTLAccelerationStructureUsageNone},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := accelerationStructureUsage(tc.flags, tc.modern)
++			if got != tc.want {
++				t.Errorf("accelerationStructureUsage(%v, %v) = %#x, want %#x", tc.flags, tc.modern, got, tc.want)
++			}
++		})
++	}
++}
++
++// TestAccelerationStructureUsageGatesMetal4Preferences is the anti-test: on a
++// system or device without Metal 4, the two preference flags must not set
++// usage bits the Metal version does not define. The older flags still map.
++func TestAccelerationStructureUsageGatesMetal4Preferences(t *testing.T) {
++	flags := gputypes.ASFlagAllowUpdate | gputypes.ASFlagPreferFastBuild |
++		gputypes.ASFlagPreferFastTrace | gputypes.ASFlagLowMemory
++	want := MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild
++	if got := accelerationStructureUsage(flags, false); got != want {
++		t.Errorf("older system usage = %#x, want %#x", got, want)
++	}
++	for _, flags := range []gputypes.AccelerationStructureFlags{
++		gputypes.ASFlagPreferFastTrace,
++		gputypes.ASFlagLowMemory,
++	} {
++		if got := accelerationStructureUsage(flags, false); got != 0 {
++			t.Errorf("older system mapped %v to %#x, want 0", flags, got)
++		}
++	}
++}
++
++// TestMetal4AccelerationPreferences pins the OS and family gate for the Metal 4
++// usage bits: both the version and the device family must agree.
++func TestMetal4AccelerationPreferences(t *testing.T) {
++	cases := []struct {
++		osMajor int
++		metal4  bool
++		want    bool
++	}{
++		{26, true, true},
++		{27, true, true},
++		{25, true, false},
++		{26, false, false},
++		{0, false, false},
++	}
++	for _, tc := range cases {
++		if got := metal4AccelerationPreferences(tc.osMajor, tc.metal4); got != tc.want {
++			t.Errorf("metal4AccelerationPreferences(%d, %v) = %v, want %v", tc.osMajor, tc.metal4, got, tc.want)
++		}
++	}
++	if (*Device)(nil).supportsMetal4AccelerationPreferences() {
++		t.Error("nil device must not report Metal 4 acceleration preferences")
++	}
++	if (&Device{supportsMetal4ASPrefs: true}).supportsMetal4AccelerationPreferences() {
++		t.Error("zero-raw device must not report Metal 4 acceleration preferences")
++	}
++	if !(&Device{raw: 1, supportsMetal4ASPrefs: true}).supportsMetal4AccelerationPreferences() {
++		t.Error("cached Metal 4 device should report true")
++	}
++}
+diff --git a/internal/hal/metal/types.go b/internal/hal/metal/types.go
+index 1d9c949..4ed9e2b 100644
+--- a/internal/hal/metal/types.go
++++ b/internal/hal/metal/types.go
+@@ -525,6 +525,7 @@ const (
+ 	MTLGPUFamilyCommon2 MTLGPUFamily = 3002
+ 	MTLGPUFamilyCommon3 MTLGPUFamily = 3003
+ 	MTLGPUFamilyMetal3  MTLGPUFamily = 5001
++	MTLGPUFamilyMetal4  MTLGPUFamily = 5002
+ )
+ 
+ // MTLVertexFormat represents vertex attribute formats.

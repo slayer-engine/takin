@@ -1,0 +1,698 @@
+From ba7cce3441b312ba8ccd03925e8df085162858b6 Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:54:32 -0800
+Subject: [PATCH 6/8] feat(metal): add DispatchThreads and DispatchThreadgroups
+ for raw MSL
+
+---
+ computepass_browser.go                   |  12 ++
+ computepass_native.go                    |  20 +++
+ computepass_rust.go                      |  12 ++
+ docs/NATIVE-MSL.md                       |  13 ++
+ internal/core/command.go                 |  22 +++
+ internal/encoder/computepass_browser.go  |   8 +
+ internal/encoder/computepass_native.go   | 145 ++++++++++++++++
+ internal/encoder/computepass_rust.go     |   8 +
+ internal/encoder/native_msl_test.go      | 209 +++++++++++++++++++++++
+ internal/hal/command.go                  |  13 ++
+ internal/hal/metal/encoder.go            |  48 ++++++
+ tools/apigolden/testdata/api_rust.txt    |   2 +
+ tools/apigolden/testdata/api_wasm.txt    |   2 +
+ tools/apigolden/testdata/api_windows.txt |   2 +
+ 14 files changed, 516 insertions(+)
+ create mode 100644 internal/encoder/native_msl_test.go
+
+diff --git a/computepass_browser.go b/computepass_browser.go
+index 1e94436..d0de10e 100644
+--- a/computepass_browser.go
++++ b/computepass_browser.go
+@@ -35,6 +35,18 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64) {
+ 	p.impl.DispatchIndirect(encoderBuffer(buffer), offset)
+ }
+ 
++// DispatchThreads is a Metal raw MSL native extension. It is a no-op on the
++// browser backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreads(threads, threadsPerThreadgroup)
++}
++
++// DispatchThreadgroups is a Metal raw MSL native extension. It is a no-op on
++// the browser backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/computepass_native.go b/computepass_native.go
+index 4213d1b..39e91e4 100644
+--- a/computepass_native.go
++++ b/computepass_native.go
+@@ -47,6 +47,26 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64) {
+ 	p.impl.DispatchIndirect(encoderBuffer(buffer), offset)
+ }
+ 
++// DispatchThreads dispatches an exact grid of total threads. It is a Metal
++// raw MSL native extension and requires a raw MSL compute pipeline; its
++// threadgroup shape is validated per dimension and against device and pipeline
++// limits, and the implied workgroup count against the device limit. Native
++// non-Metal backends record an unsupported error; Rust and browser builds are
++// no-ops because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreads(threads, threadsPerThreadgroup)
++}
++
++// DispatchThreadgroups dispatches explicit threadgroups with an explicit
++// threads-per-threadgroup shape. It is a Metal raw MSL native extension and
++// requires a raw MSL compute pipeline; threadgroup counts and shape are
++// validated against device and pipeline limits. Native non-Metal backends
++// record an unsupported error; Rust and browser builds are no-ops because raw
++// MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/computepass_rust.go b/computepass_rust.go
+index e608df6..7b5eccc 100644
+--- a/computepass_rust.go
++++ b/computepass_rust.go
+@@ -35,6 +35,18 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64) {
+ 	p.impl.DispatchIndirect(encoderBuffer(buffer), offset)
+ }
+ 
++// DispatchThreads is a Metal raw MSL native extension. It is a no-op on the
++// Rust backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreads(threads, threadsPerThreadgroup)
++}
++
++// DispatchThreadgroups is a Metal raw MSL native extension. It is a no-op on
++// the Rust backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/docs/NATIVE-MSL.md b/docs/NATIVE-MSL.md
+index 9442a9e..58ee545 100644
+--- a/docs/NATIVE-MSL.md
++++ b/docs/NATIVE-MSL.md
+@@ -51,3 +51,16 @@ the layout's `(group, binding)` pairs through `mslmap` and rejects uncovered or
+ wrong-kind declared slots with an explicit error. Core does not duplicate slot
+ arithmetic; `MetalBufferSlot` exposes the actual mapping, and reflection sizes
+ feed late-sized buffer validation by `(group, binding)`.
++
++## Compute pass dispatch commands
++
++- `DispatchThreads(threads, threadsPerThreadgroup [3]uint32)` encodes Metal
++  `dispatchThreads:threadsPerThreadgroup:`. Threadgroup dimensions are validated
++  per dimension against `MaxComputeWorkgroupSizeX/Y/Z` and in product against
++  `MaxComputeInvocationsPerWorkgroup` and the pipeline's
++  `MaxTotalThreadsPerThreadgroup`; `ceil(threads/threadgroup)` per dimension is
++  validated against `MaxComputeWorkgroupsPerDimension` using uint64 arithmetic.
++- `DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32)` encodes
++  Metal `dispatchThreadgroups:threadsPerThreadgroup:` with the same validation.
++- Plain `Dispatch` and `DispatchIndirect` record an error on a raw MSL pipeline.
++  Native dispatches do not add a `memoryBarrierWithScope:` after each dispatch.
+diff --git a/internal/core/command.go b/internal/core/command.go
+index 1a373a5..063d444 100644
+--- a/internal/core/command.go
++++ b/internal/core/command.go
+@@ -1922,6 +1922,28 @@ func (p *CoreComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64)
+ 	}
+ }
+ 
++// DispatchThreads forwards an exact-total-thread dispatch to a HAL pass with
++// raw MSL support.
++func (p *CoreComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	if p.ended {
++		return
++	}
++	if native, ok := p.raw.(hal.ComputePassNative); ok && native != nil {
++		native.DispatchThreads(threads, threadsPerThreadgroup)
++	}
++}
++
++// DispatchThreadgroups forwards an explicit-threadgroup dispatch to a HAL pass
++// with raw MSL support.
++func (p *CoreComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	if p.ended {
++		return
++	}
++	if native, ok := p.raw.(hal.ComputePassNative); ok && native != nil {
++		native.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
++	}
++}
++
+ // End ends the compute pass.
+ func (p *CoreComputePassEncoder) End() error {
+ 	if p.ended {
+diff --git a/internal/encoder/computepass_browser.go b/internal/encoder/computepass_browser.go
+index dcf898b..46aaf1c 100644
+--- a/internal/encoder/computepass_browser.go
++++ b/internal/encoder/computepass_browser.go
+@@ -49,6 +49,14 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *resource.Buffer, offset ui
+ 	p.browser.DispatchIndirect(buffer.Browser().Ref(), offset)
+ }
+ 
++// DispatchThreads is a Metal raw MSL native extension. It is a no-op on the
++// browser backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreads([3]uint32, [3]uint32) {}
++
++// DispatchThreadgroups is a Metal raw MSL native extension. It is a no-op on
++// the browser backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreadgroups([3]uint32, [3]uint32) {}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	if p.released {
+diff --git a/internal/encoder/computepass_native.go b/internal/encoder/computepass_native.go
+index d3eefbe..00eeb6d 100644
+--- a/internal/encoder/computepass_native.go
++++ b/internal/encoder/computepass_native.go
+@@ -155,11 +155,152 @@ func (p *ComputePassEncoder) validateDispatchState(method string) bool {
+ 	return true
+ }
+ 
++// pipelineIsRawMSL reports whether the currently bound compute pipeline was
++// created from raw MSL source.
++func (p *ComputePassEncoder) pipelineIsRawMSL() bool {
++	if p.currentPipeline == nil {
++		return false
++	}
++	native, ok := p.currentPipeline.HAL().(hal.ComputePipelineNative)
++	return ok && native.NativeMSL()
++}
++
++// validateNativePass checks that the backend HAL pass supports the raw MSL
++// compute extension and the bound pipeline came from raw MSL.
++func (p *ComputePassEncoder) validateNativePass(method string) bool {
++	raw := p.core.RawPass()
++	if raw == nil {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: compute pass is not recording", method))
++		return false
++	}
++	if _, ok := raw.(hal.ComputePassNative); !ok {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: backend does not support raw MSL compute commands", method))
++		return false
++	}
++	if !p.pipelineIsRawMSL() {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: requires a raw MSL compute pipeline", method))
++		return false
++	}
++	return true
++}
++
++// validateNativeThreadgroup checks the explicit threads-per-threadgroup shape
++// against device and pipeline limits.
++func (p *ComputePassEncoder) validateNativeThreadgroup(method string, tg [3]uint32) bool {
++	if tg[0] == 0 || tg[1] == 0 || tg[2] == 0 {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: threadgroup size (%d, %d, %d) has a zero dimension",
++			method, tg[0], tg[1], tg[2]))
++		return false
++	}
++	limits := p.core.Device().Limits
++	dimLimits := [3]uint32{
++		limits.MaxComputeWorkgroupSizeX,
++		limits.MaxComputeWorkgroupSizeY,
++		limits.MaxComputeWorkgroupSizeZ,
++	}
++	dimNames := [3]string{"X", "Y", "Z"}
++	for dim := 0; dim < 3; dim++ {
++		if tg[dim] > dimLimits[dim] {
++			p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: threadgroup size %s %d exceeds device limit %d",
++				method, dimNames[dim], tg[dim], dimLimits[dim]))
++			return false
++		}
++	}
++	limit := uint64(limits.MaxComputeInvocationsPerWorkgroup)
++	xy := uint64(tg[0]) * uint64(tg[1])
++	// Check product without overflowing uint64 even with pathological limits:
++	// xy <= limit / tg[2] implies xy*tg[2] <= limit <= MaxUint64.
++	if xy > limit || xy > limit/uint64(tg[2]) {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: threadgroup size %dx%dx%d exceeds device limit %d",
++			method, tg[0], tg[1], tg[2], limit))
++		return false
++	}
++	product := xy * uint64(tg[2])
++	if p.currentPipeline != nil {
++		if native, ok := p.currentPipeline.HAL().(hal.ComputePipelineNative); ok {
++			if limit, ok := native.MaxTotalThreadsPerThreadgroup(); ok && product > uint64(limit) {
++				p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: threadgroup size %dx%dx%d exceeds pipeline limit %d",
++					method, tg[0], tg[1], tg[2], limit))
++				return false
++			}
++		}
++	}
++	return true
++}
++
++// DispatchThreads dispatches an exact grid of total threads through the raw MSL
++// compute extension. The implied workgroup count ceil(threads/threadgroup) in
++// each dimension is validated against MaxComputeWorkgroupsPerDimension.
++func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	const method = "DispatchThreads"
++	if !p.validateDispatchState(method) || !p.validateNativePass(method) {
++		return
++	}
++	if threads[0] == 0 || threads[1] == 0 || threads[2] == 0 {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: thread grid (%d, %d, %d) has a zero dimension",
++			method, threads[0], threads[1], threads[2]))
++		return
++	}
++	if !p.validateNativeThreadgroup(method, threadsPerThreadgroup) {
++		return
++	}
++	limit := uint64(p.core.Device().Limits.MaxComputeWorkgroupsPerDimension)
++	for dim := 0; dim < 3; dim++ {
++		count := (uint64(threads[dim]) + uint64(threadsPerThreadgroup[dim]) - 1) / uint64(threadsPerThreadgroup[dim])
++		if count > limit {
++			p.encoder.SetError(fmt.Errorf(
++				"wgpu: ComputePass.%s: thread grid (%d, %d, %d) with threadgroup (%d, %d, %d) implies %d threadgroups in dimension %d, exceeding device limit %d",
++				method, threads[0], threads[1], threads[2],
++				threadsPerThreadgroup[0], threadsPerThreadgroup[1], threadsPerThreadgroup[2],
++				count, dim, limit))
++			return
++		}
++	}
++	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
++		return
++	}
++	p.flushBindGroups()
++	p.core.DispatchThreads(threads, threadsPerThreadgroup)
++}
++
++// DispatchThreadgroups dispatches explicit threadgroups with an explicit
++// threads-per-threadgroup shape through the raw MSL compute extension.
++func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	const method = "DispatchThreadgroups"
++	if !p.validateDispatchState(method) || !p.validateNativePass(method) {
++		return
++	}
++	if threadgroups[0] == 0 || threadgroups[1] == 0 || threadgroups[2] == 0 {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: threadgroup count (%d, %d, %d) has a zero dimension",
++			method, threadgroups[0], threadgroups[1], threadgroups[2]))
++		return
++	}
++	limit := p.core.Device().Limits.MaxComputeWorkgroupsPerDimension
++	if threadgroups[0] > limit || threadgroups[1] > limit || threadgroups[2] > limit {
++		p.encoder.SetError(fmt.Errorf(
++			"wgpu: ComputePass.%s: threadgroup count (%d, %d, %d) exceeds device limit %d",
++			method, threadgroups[0], threadgroups[1], threadgroups[2], limit))
++		return
++	}
++	if !p.validateNativeThreadgroup(method, threadsPerThreadgroup) {
++		return
++	}
++	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
++		return
++	}
++	p.flushBindGroups()
++	p.core.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
++}
++
+ // Dispatch dispatches compute work.
+ func (p *ComputePassEncoder) Dispatch(x, y, z uint32) {
+ 	if !p.validateDispatchState("Dispatch") {
+ 		return
+ 	}
++	if p.pipelineIsRawMSL() {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.Dispatch: raw MSL pipelines require DispatchThreads or DispatchThreadgroups"))
++		return
++	}
+ 
+ 	// VAL-009: Validate workgroup counts against device limits.
+ 	// Matches Rust wgpu-core compute.rs:853-870.
+@@ -217,6 +358,10 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *resource.Buffer, offset ui
+ 	if !p.validateDispatchState("DispatchIndirect") {
+ 		return
+ 	}
++	if p.pipelineIsRawMSL() {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.DispatchIndirect: raw MSL pipelines require DispatchThreads or DispatchThreadgroups"))
++		return
++	}
+ 	if buffer == nil {
+ 		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.DispatchIndirect: buffer is nil"))
+ 		return
+diff --git a/internal/encoder/computepass_rust.go b/internal/encoder/computepass_rust.go
+index a17dd04..a4e5f9e 100644
+--- a/internal/encoder/computepass_rust.go
++++ b/internal/encoder/computepass_rust.go
+@@ -52,6 +52,14 @@ func (p *ComputePassEncoder) DispatchIndirect(buffer *resource.Buffer, offset ui
+ 	p.r.DispatchWorkgroupsIndirect(buffer.R(), offset)
+ }
+ 
++// DispatchThreads is a Metal raw MSL native extension. It is a no-op on the
++// Rust backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreads([3]uint32, [3]uint32) {}
++
++// DispatchThreadgroups is a Metal raw MSL native extension. It is a no-op on
++// the Rust backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) DispatchThreadgroups([3]uint32, [3]uint32) {}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	if p.released {
+diff --git a/internal/encoder/native_msl_test.go b/internal/encoder/native_msl_test.go
+new file mode 100644
+index 0000000..476ec9a
+--- /dev/null
++++ b/internal/encoder/native_msl_test.go
+@@ -0,0 +1,209 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package encoder
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/wgpu/internal/core"
++	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/pipeline"
++)
++
++type nativePassCall struct {
++	kind string
++	a, b [3]uint32
++}
++
++type recordingNativePass struct {
++	hal.ComputePassEncoder
++	calls []nativePassCall
++}
++
++func (p *recordingNativePass) End()                                         {}
++func (p *recordingNativePass) SetPipeline(hal.ComputePipeline)              {}
++func (p *recordingNativePass) SetBindGroup(uint32, hal.BindGroup, []uint32) {}
++func (p *recordingNativePass) Dispatch(uint32, uint32, uint32)              {}
++func (p *recordingNativePass) DispatchIndirect(hal.Buffer, uint64)          {}
++func (p *recordingNativePass) DispatchThreads(threads, tg [3]uint32) {
++	p.calls = append(p.calls, nativePassCall{kind: "threads", a: threads, b: tg})
++}
++func (p *recordingNativePass) DispatchThreadgroups(groups, tg [3]uint32) {
++	p.calls = append(p.calls, nativePassCall{kind: "threadgroups", a: groups, b: tg})
++}
++
++type plainHALPass struct {
++	hal.ComputePassEncoder
++}
++
++func (p *plainHALPass) End()                                         {}
++func (p *plainHALPass) SetPipeline(hal.ComputePipeline)              {}
++func (p *plainHALPass) SetBindGroup(uint32, hal.BindGroup, []uint32) {}
++func (p *plainHALPass) Dispatch(uint32, uint32, uint32)              {}
++func (p *plainHALPass) DispatchIndirect(hal.Buffer, uint64)          {}
++
++type nativeTestHALCommandEncoder struct {
++	testHALCommandEncoder
++	pass hal.ComputePassEncoder
++}
++
++func (e nativeTestHALCommandEncoder) BeginComputePass(*hal.ComputePassDescriptor) hal.ComputePassEncoder {
++	return e.pass
++}
++
++type nativeTestHALDevice struct {
++	testHALDevice
++	enc hal.CommandEncoder
++}
++
++func (d nativeTestHALDevice) CreateCommandEncoder(*hal.CommandEncoderDescriptor) (hal.CommandEncoder, error) {
++	return d.enc, nil
++}
++
++func (d nativeTestHALDevice) CreateShaderModule(*hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
++	return nil, errors.New("encoder test device: no shader modules")
++}
++
++type mockNativePipeline struct {
++	hal.ComputePipeline
++	native bool
++	max    uint32
++}
++
++func (p *mockNativePipeline) Destroy()                                          {}
++func (p *mockNativePipeline) NativeMSL() bool                                   { return p.native }
++func (p *mockNativePipeline) BufferDataSize(group, binding uint32) (uint64, bool) { return 0, false }
++func (p *mockNativePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	return binding, true
++}
++func (p *mockNativePipeline) ThreadExecutionWidth() (uint32, bool)          { return 32, p.native }
++func (p *mockNativePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return p.max, p.native }
++
++func newNativeComputePassFixture(t *testing.T, raw hal.ComputePassEncoder, native bool) (*ComputePassEncoder, *CommandEncoder) {
++	t.Helper()
++	halDev := nativeTestHALDevice{enc: nativeTestHALCommandEncoder{pass: raw}}
++	limits := gputypes.DefaultLimits()
++	limits.MaxComputeWorkgroupSizeX = 256
++	limits.MaxComputeWorkgroupSizeY = 256
++	limits.MaxComputeWorkgroupSizeZ = 64
++	limits.MaxComputeInvocationsPerWorkgroup = 1024
++	limits.MaxComputeWorkgroupsPerDimension = 65535
++	coreDev := core.NewDevice(halDev, nil, 0, limits, "native-msl-encoder-test")
++	t.Cleanup(coreDev.Destroy)
++	coreEnc, err := coreDev.CreateCommandEncoder("native-msl")
++	if err != nil {
++		t.Fatalf("CreateCommandEncoder: %v", err)
++	}
++	userEnc := NewCommandEncoder(CommandEncoderInit{Core: coreEnc, Device: testDeviceHost{}})
++	start, err := userEnc.BeginComputePass(nil)
++	if err != nil {
++		t.Fatalf("BeginComputePass: %v", err)
++	}
++	pass := NewComputePassEncoder(start, userEnc)
++	pl := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
++		HAL: &mockNativePipeline{native: native, max: 1024},
++	})
++	pass.SetPipeline(pl)
++	return pass, userEnc
++}
++
++func TestNativeComputeDispatchThreadsAndThreadgroups(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassFixture(t, raw, true)
++
++	pass.DispatchThreads([3]uint32{1920, 1080, 1}, [3]uint32{32, 32, 1})
++	pass.DispatchThreadgroups([3]uint32{4, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	if len(raw.calls) != 2 {
++		t.Fatalf("got %d HAL calls, want 2: %+v", len(raw.calls), raw.calls)
++	}
++	if raw.calls[0].kind != "threads" || raw.calls[0].a != [3]uint32{1920, 1080, 1} || raw.calls[0].b != [3]uint32{32, 32, 1} {
++		t.Errorf("call 0 = %+v", raw.calls[0])
++	}
++	if raw.calls[1].kind != "threadgroups" || raw.calls[1].a != [3]uint32{4, 1, 1} || raw.calls[1].b != [3]uint32{64, 1, 1} {
++		t.Errorf("call 1 = %+v", raw.calls[1])
++	}
++}
++
++func TestNativeComputeDispatchValidationErrors(t *testing.T) {
++	tests := []struct {
++		name string
++		do   func(p *ComputePassEncoder)
++	}{
++		{"zero thread grid", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{0, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"zero threadgroup", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{0, 1, 1}) }},
++		{"threadgroup X over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{257, 1, 1}, [3]uint32{257, 1, 1}) }},
++		{"threadgroup Y over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{1, 257, 1}, [3]uint32{1, 257, 1}) }},
++		{"threadgroup Z over device limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{1, 1, 65}) }},
++		{"threadgroup product over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 64, 1}) }},
++		{"implied threadgroup count over limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{65536, 1, 1}, [3]uint32{1, 1, 1}) }},
++		{"implied ceil count over limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{65535*32 + 1, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"implied count near uint32 max", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{^uint32(0), 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"zero threadgroup count", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{0, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"threadgroup count over limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{65536, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"plain Dispatch on raw MSL", func(p *ComputePassEncoder) { p.Dispatch(1, 1, 1) }},
++		{"plain DispatchIndirect on raw MSL", func(p *ComputePassEncoder) { p.DispatchIndirect(nil, 0) }},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			raw := &recordingNativePass{}
++			pass, enc := newNativeComputePassFixture(t, raw, true)
++			tt.do(pass)
++			if enc.Core().Error() == nil {
++				t.Fatal("expected a deferred encoder error")
++			}
++		})
++	}
++}
++
++func TestNativeComputeDerivedGridBoundaryAllowed(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass.DispatchThreads([3]uint32{65535 * 32, 1, 1}, [3]uint32{32, 1, 1})
++	pass.DispatchThreadgroups([3]uint32{65535, 1, 1}, [3]uint32{256, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("boundary dispatch rejected: %v", err)
++	}
++	if len(raw.calls) != 2 {
++		t.Fatalf("got %d HAL calls, want 2", len(raw.calls))
++	}
++}
++
++func TestNativeComputeUnsupportedBackendAndNonRawPipeline(t *testing.T) {
++	raw := &plainHALPass{}
++	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{32, 1, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("DispatchThreads on backend without ComputePassNative: want error")
++	}
++
++	raw2 := &recordingNativePass{}
++	pass2, enc2 := newNativeComputePassFixture(t, raw2, false)
++	pass2.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{32, 1, 1})
++	if enc2.Core().Error() == nil {
++		t.Fatal("DispatchThreads on non-raw pipeline: want error")
++	}
++	if len(raw2.calls) != 0 {
++		t.Errorf("unexpected HAL calls: %+v", raw2.calls)
++	}
++}
++
++func TestNativeComputeThreadgroupPipelineLimit(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassFixture(t, raw, true)
++	low := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
++		HAL: &mockNativePipeline{native: true, max: 256},
++	})
++	pass.SetPipeline(low)
++	pass.DispatchThreads([3]uint32{1024, 1, 1}, [3]uint32{32, 16, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("threadgroup over pipeline maxTotalThreadsPerThreadgroup: want error")
++	}
++}
+diff --git a/internal/hal/command.go b/internal/hal/command.go
+index e889008..d4bdbcf 100644
+--- a/internal/hal/command.go
++++ b/internal/hal/command.go
+@@ -179,6 +179,19 @@ type ComputePassEncoder interface {
+ 	DispatchIndirect(buffer Buffer, offset uint64)
+ }
+ 
++// ComputePassNative is an optional capability for raw MSL compute passes.
++// It provides Metal's exact total-thread and explicit-threadgroup dispatch,
++// without changing the portable ComputePassEncoder interface.
++type ComputePassNative interface {
++	// DispatchThreads dispatches an exact grid of total threads (Metal
++	// dispatchThreads:threadsPerThreadgroup:). It requires a raw MSL pipeline.
++	DispatchThreads(threads, threadsPerThreadgroup [3]uint32)
++	// DispatchThreadgroups dispatches threadgroups with an explicit
++	// threadsPerThreadgroup (Metal dispatchThreadgroups:threadsPerThreadgroup:).
++	// It requires a raw MSL pipeline.
++	DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32)
++}
++
+ // RenderBundle is a pre-recorded set of render commands.
+ // Bundles can be executed multiple times for better performance.
+ type RenderBundle interface {
+diff --git a/internal/hal/metal/encoder.go b/internal/hal/metal/encoder.go
+index c76d2e9..eae3d10 100644
+--- a/internal/hal/metal/encoder.go
++++ b/internal/hal/metal/encoder.go
+@@ -1261,6 +1261,54 @@ func boundBufferSize(res gputypes.BufferBinding) uint64 {
+ 	return 0
+ }
+ 
++// DispatchThreads dispatches an exact grid of total threads, matching Metal's
++// dispatchThreads:threadsPerThreadgroup:. Raw MSL kernels that use
++// threads_per_grid or in-thread coordinates rely on this exact form.
++func (e *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]uint32) {
++	if e.pipeline == nil || e.raw == 0 {
++		return
++	}
++	e.bindBufferSizes()
++	grid := MTLSize{
++		Width:  NSUInteger(threads[0]),
++		Height: NSUInteger(threads[1]),
++		Depth:  NSUInteger(threads[2]),
++	}
++	group := MTLSize{
++		Width:  NSUInteger(threadsPerThreadgroup[0]),
++		Height: NSUInteger(threadsPerThreadgroup[1]),
++		Depth:  NSUInteger(threadsPerThreadgroup[2]),
++	}
++	msgSendVoid(e.raw, Sel("dispatchThreads:threadsPerThreadgroup:"),
++		argStruct(grid, mtlSizeType),
++		argStruct(group, mtlSizeType),
++	)
++}
++
++// DispatchThreadgroups dispatches explicit threadgroups with an explicit
++// threads-per-threadgroup size, matching Metal's
++// dispatchThreadgroups:threadsPerThreadgroup:.
++func (e *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32) {
++	if e.pipeline == nil || e.raw == 0 {
++		return
++	}
++	e.bindBufferSizes()
++	groups := MTLSize{
++		Width:  NSUInteger(threadgroups[0]),
++		Height: NSUInteger(threadgroups[1]),
++		Depth:  NSUInteger(threadgroups[2]),
++	}
++	groupSize := MTLSize{
++		Width:  NSUInteger(threadsPerThreadgroup[0]),
++		Height: NSUInteger(threadsPerThreadgroup[1]),
++		Depth:  NSUInteger(threadsPerThreadgroup[2]),
++	}
++	msgSendVoid(e.raw, Sel("dispatchThreadgroups:threadsPerThreadgroup:"),
++		argStruct(groups, mtlSizeType),
++		argStruct(groupSize, mtlSizeType),
++	)
++}
++
+ // Dispatch dispatches compute workgroups.
+ func (e *ComputePassEncoder) Dispatch(x, y, z uint32) {
+ 	if e.pipeline == nil {
+diff --git a/tools/apigolden/testdata/api_rust.txt b/tools/apigolden/testdata/api_rust.txt
+index 5e1bbdb..6feab8d 100644
+--- a/tools/apigolden/testdata/api_rust.txt
++++ b/tools/apigolden/testdata/api_rust.txt
+@@ -207,6 +207,8 @@ type ComputePassEncoder struct {
+ }
+ method (*ComputePassEncoder) Dispatch(x uint32, y uint32, z uint32)
+ method (*ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64)
++method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, threadsPerThreadgroup [3]uint32)
++method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+diff --git a/tools/apigolden/testdata/api_wasm.txt b/tools/apigolden/testdata/api_wasm.txt
+index 07485cb..a3ac545 100644
+--- a/tools/apigolden/testdata/api_wasm.txt
++++ b/tools/apigolden/testdata/api_wasm.txt
+@@ -207,6 +207,8 @@ type ComputePassEncoder struct {
+ }
+ method (*ComputePassEncoder) Dispatch(x uint32, y uint32, z uint32)
+ method (*ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64)
++method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, threadsPerThreadgroup [3]uint32)
++method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+diff --git a/tools/apigolden/testdata/api_windows.txt b/tools/apigolden/testdata/api_windows.txt
+index 649591a..0a9ad9b 100644
+--- a/tools/apigolden/testdata/api_windows.txt
++++ b/tools/apigolden/testdata/api_windows.txt
+@@ -209,6 +209,8 @@ type ComputePassEncoder struct {
+ }
+ method (*ComputePassEncoder) Dispatch(x uint32, y uint32, z uint32)
+ method (*ComputePassEncoder) DispatchIndirect(buffer *Buffer, offset uint64)
++method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, threadsPerThreadgroup [3]uint32)
++method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)

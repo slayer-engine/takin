@@ -1,0 +1,1011 @@
+From b6db61bbd389470227ec78b16fe48c466232256e Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:52:42 -0800
+Subject: [PATCH 4/8] feat(metal): add raw MSL compute pipeline reflection and
+ limit getters
+
+---
+ descriptor.go                            |  8 +++
+ descriptor_browser.go                    |  3 +
+ descriptor_drift_test.go                 |  1 +
+ descriptor_roundtrip_test.go             |  2 +-
+ descriptor_rust.go                       |  3 +
+ descriptor_test.go                       | 11 +++
+ device_browser.go                        |  3 +
+ device_native.go                         |  1 +
+ device_rust.go                           |  3 +
+ docs/ARCHITECTURE.md                     |  1 +
+ docs/NATIVE-MSL.md                       | 43 ++++++++++++
+ internal/device/device_native.go         | 36 +++++++++-
+ internal/device/native_msl_test.go       | 53 +++++++++++++++
+ internal/hal/metal/device.go             | 87 ++++++++++++++++++++++++
+ internal/hal/metal/resource.go           | 52 ++++++++++++++
+ internal/hal/resource.go                 | 20 ++++++
+ internal/pipeline/native_msl_test.go     | 63 +++++++++++++++++
+ internal/pipeline/pipeline_browser.go    | 16 +++++
+ internal/pipeline/pipeline_native.go     | 60 ++++++++++++++++
+ internal/pipeline/pipeline_rust.go       | 16 +++++
+ native_msl_pipeline_test.go              | 66 ++++++++++++++++++
+ pipeline.go                              | 46 +++++++++++++
+ pipeline_browser.go                      | 19 ++++++
+ pipeline_rust.go                         | 15 ++++
+ tools/apigolden/testdata/api_rust.txt    |  6 ++
+ tools/apigolden/testdata/api_wasm.txt    |  6 ++
+ tools/apigolden/testdata/api_windows.txt |  6 ++
+ 27 files changed, 644 insertions(+), 2 deletions(-)
+ create mode 100644 docs/NATIVE-MSL.md
+ create mode 100644 internal/pipeline/native_msl_test.go
+ create mode 100644 native_msl_pipeline_test.go
+
+diff --git a/descriptor.go b/descriptor.go
+index f9a79f4..275a8ca 100644
+--- a/descriptor.go
++++ b/descriptor.go
+@@ -193,6 +193,13 @@ type ShaderModuleDescriptor struct {
+ 	Label string
+ 	WGSL  string   // WGSL source code
+ 	SPIRV []uint32 // SPIR-V bytecode (alternative to WGSL)
++	// MSL is raw Metal Shading Language source for a compute-only Metal
++	// native extension. It is mutually exclusive with WGSL and SPIRV, is not
++	// parsed, lowered, or validated by naga, and is compiled directly by the
++	// Metal backend. The entry point name is selected at pipeline creation.
++	// Raw MSL modules may only be used with compute pipelines, not render
++	// pipelines, and non-Metal backends refuse them.
++	MSL string
+ }
+ 
+ // toHAL converts a ShaderModuleDescriptor to a hal.ShaderModuleDescriptor.
+@@ -202,6 +209,7 @@ func (d *ShaderModuleDescriptor) toHAL() *hal.ShaderModuleDescriptor {
+ 		Source: hal.ShaderSource{
+ 			WGSL:  d.WGSL,
+ 			SPIRV: d.SPIRV,
++			MSL:   d.MSL,
+ 		},
+ 	}
+ }
+diff --git a/descriptor_browser.go b/descriptor_browser.go
+index 5e52b9b..6a3330a 100644
+--- a/descriptor_browser.go
++++ b/descriptor_browser.go
+@@ -92,6 +92,9 @@ type ShaderModuleDescriptor struct {
+ 	Label string
+ 	WGSL  string   // WGSL source code
+ 	SPIRV []uint32 // SPIR-V bytecode (alternative to WGSL)
++	// MSL is raw Metal Shading Language source (Metal-only, compute-only
++	// native extension; refused on this backend).
++	MSL string
+ }
+ 
+ // CommandEncoderDescriptor describes command encoder creation.
+diff --git a/descriptor_drift_test.go b/descriptor_drift_test.go
+index 63d4805..ce74bc0 100644
+--- a/descriptor_drift_test.go
++++ b/descriptor_drift_test.go
+@@ -403,6 +403,7 @@ var shaderModuleDescriptorDrift = DriftSpec{
+ 		"Label": "Label",
+ 		"WGSL":  "Source.WGSL",
+ 		"SPIRV": "Source.SPIRV",
++		"MSL":   "Source.MSL",
+ 	},
+ 	IgnoredOnMirrorOnly: map[string]string{
+ 		"IR":   "naga IR of Source.WGSL, parsed and validated once by core (hal/descriptor.go:370); no public field produces it",
+diff --git a/descriptor_roundtrip_test.go b/descriptor_roundtrip_test.go
+index 82283bb..c5a1ca9 100644
+--- a/descriptor_roundtrip_test.go
++++ b/descriptor_roundtrip_test.go
+@@ -336,7 +336,7 @@ func querySetDescriptorFromHAL(h *hal.QuerySetDescriptor) QuerySetDescriptor {
+ }
+ 
+ func shaderModuleDescriptorFromHAL(h *hal.ShaderModuleDescriptor) ShaderModuleDescriptor {
+-	return ShaderModuleDescriptor{Label: h.Label, WGSL: h.Source.WGSL, SPIRV: copySlice(h.Source.SPIRV)}
++	return ShaderModuleDescriptor{Label: h.Label, WGSL: h.Source.WGSL, SPIRV: copySlice(h.Source.SPIRV), MSL: h.Source.MSL}
+ }
+ 
+ func commandEncoderDescriptorFromHAL(h *hal.CommandEncoderDescriptor) CommandEncoderDescriptor {
+diff --git a/descriptor_rust.go b/descriptor_rust.go
+index 253706c..845e906 100644
+--- a/descriptor_rust.go
++++ b/descriptor_rust.go
+@@ -92,6 +92,9 @@ type ShaderModuleDescriptor struct {
+ 	Label string
+ 	WGSL  string   // WGSL source code
+ 	SPIRV []uint32 // SPIR-V bytecode (alternative to WGSL)
++	// MSL is raw Metal Shading Language source (Metal-only, compute-only
++	// native extension; refused on this backend).
++	MSL string
+ }
+ 
+ // CommandEncoderDescriptor describes command encoder creation.
+diff --git a/descriptor_test.go b/descriptor_test.go
+index 703781f..b589c56 100644
+--- a/descriptor_test.go
++++ b/descriptor_test.go
+@@ -167,6 +167,17 @@ func TestShaderModuleDescriptorToHAL(t *testing.T) {
+ 			t.Errorf("Source.SPIRV length = %d, want %d", len(halDesc.Source.SPIRV), len(spirv))
+ 		}
+ 	})
++
++	t.Run("MSL source", func(t *testing.T) {
++		desc := ShaderModuleDescriptor{
++			Label: "msl-shader",
++			MSL:   "kernel void main() {}",
++		}
++		halDesc := desc.toHAL()
++		if halDesc.Source.MSL != desc.MSL {
++			t.Errorf("Source.MSL = %q, want %q", halDesc.Source.MSL, desc.MSL)
++		}
++	})
+ }
+ 
+ func TestCommandEncoderDescriptorToHAL(t *testing.T) {
+diff --git a/device_browser.go b/device_browser.go
+index fc2ad93..7ffcadb 100644
+--- a/device_browser.go
++++ b/device_browser.go
+@@ -156,6 +156,9 @@ func (d *Device) CreateShaderModule(desc *ShaderModuleDescriptor) (*ShaderModule
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("wgpu: shader module descriptor is nil")
+ 	}
++	if desc.MSL != "" {
++		return nil, fmt.Errorf("wgpu: raw MSL shader source requires the Metal backend")
++	}
+ 	jsDesc := browser.BuildShaderModuleDescriptor(desc.Label, desc.WGSL)
+ 	impl, err := d.impl.CreateShaderModule(jsDesc)
+ 	if err != nil {
+diff --git a/device_native.go b/device_native.go
+index 4856a50..622a88a 100644
+--- a/device_native.go
++++ b/device_native.go
+@@ -135,6 +135,7 @@ func (d *Device) CreateShaderModule(desc *ShaderModuleDescriptor) (*ShaderModule
+ 			Source: hal.ShaderSource{
+ 				WGSL:  desc.WGSL,
+ 				SPIRV: desc.SPIRV,
++				MSL:   desc.MSL,
+ 			},
+ 		}
+ 	}
+diff --git a/device_rust.go b/device_rust.go
+index 003228b..88d6e29 100644
+--- a/device_rust.go
++++ b/device_rust.go
+@@ -124,6 +124,9 @@ func (d *Device) CreateShaderModule(desc *ShaderModuleDescriptor) (*ShaderModule
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("wgpu: shader module descriptor is nil")
+ 	}
++	if desc.MSL != "" {
++		return nil, fmt.Errorf("wgpu: raw MSL shader source requires the Metal backend")
++	}
+ 	impl, err := d.impl.CreateShaderModule(desc.Label, desc.WGSL, desc.SPIRV)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 1192cd4..4df5590 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -117,6 +117,7 @@ Pure Go Metal implementation via Objective-C runtime message sending.
+ - `device.go` — Device, resource creation, fence management, `isAppleGPU` via `MTLGPUFamilyApple1`
+ - `queue.go` — Command submission, texture writes
+ - Uses scoped autorelease pools with `LockOSThread` (create + drain on same OS thread, Go 1.14+ preemption safe)
++- Raw native MSL shader/pipeline seam and performance notes: [NATIVE-MSL.md](NATIVE-MSL.md)
+ 
+ ### `internal/hal/dx12/` — DirectX 12 Backend
+ 
+diff --git a/docs/NATIVE-MSL.md b/docs/NATIVE-MSL.md
+new file mode 100644
+index 0000000..6a97e3b
+--- /dev/null
++++ b/docs/NATIVE-MSL.md
+@@ -0,0 +1,43 @@
++# Native MSL (Metal-only, compute-only)
++
++GoGPU's portable shader input is WGSL (or SPIR-V). The native MSL extension is a
++narrow Metal-only escape hatch for compute shaders whose source uses Metal
++features that the portable languages cannot express equivalently, such as
++`precise::` math, 64-bit integers, pointer-packed aliases, fixed `[[buffer(N)]]`
++slots, inline `setBytes:` parameters and nested acceleration-structure queries.
++
++## Shader modules and compute pipelines
++
++- `ShaderModuleDescriptor.MSL` takes raw Metal Shading Language source. It is
++  mutually exclusive with `WGSL` and `SPIRV`, compute-only, and is not parsed,
++  lowered or validated by naga; the Metal compiler is the validator. Non-Metal
++  native backends, Rust and browser builds refuse it explicitly.
++- `Device.CreateShaderModule` compiles the source once per module with default
++  `MTLCompileOptions` (`[MTLCompileOptions new]`, no explicit
++  `languageVersion`/`preserveInvariance`), matching direct Metal bridge output
++  rather than the Naga-generated MSL path's options.
++- `CreateComputePipeline` selects the entry point by name from the compiled
++  library, requests `MTLPipelineOptionBindingInfo` reflection and caches:
++  - `ComputePipeline.NativeMSL() bool`
++  - `ComputePipeline.BufferDataSize(group, binding uint32) (uint64, bool)`
++  - `ComputePipeline.MetalBufferSlot(group, binding uint32) (uint32, bool)`
++  - `ComputePipeline.ThreadExecutionWidth() (uint32, bool)`
++  - `ComputePipeline.MaxTotalThreadsPerThreadgroup() (uint32, bool)`
++- Raw MSL modules are rejected by `CreateRenderPipeline` with
++  `CreateRenderPipelineErrorRawMSLUnsupported`; pipeline constants are rejected
++  on raw MSL compute pipelines. No format, layout or naga workgroup-size checks
++  run on the raw module.
++
++## Slot contract and reflection
++
++Raw MSL kernels address fixed `[[buffer(N)]]` slots, while public WebGPU layouts
++address `(group, binding)` entries. Metal assigns slots with the shared
++`mslmap.StageLayout` numbering used by bind groups and shader compilation:
++compute-visible buffer and acceleration-structure entries take consecutive buffer
++slots group by group in binding order.
++
++At pipeline creation the Metal backend maps reflection `bufferDataSize` values to
++the layout's `(group, binding)` pairs through `mslmap` and rejects uncovered or
++wrong-kind declared slots with an explicit error. Core does not duplicate slot
++arithmetic; `MetalBufferSlot` exposes the actual mapping, and reflection sizes
++feed late-sized buffer validation by `(group, binding)`.
+diff --git a/internal/device/device_native.go b/internal/device/device_native.go
+index 45c6701..201be59 100644
+--- a/internal/device/device_native.go
++++ b/internal/device/device_native.go
+@@ -1632,6 +1632,34 @@ func makeLateSizedBufferGroups(
+ 	return groups
+ }
+ 
++// rawMSLShaderBindingSizes maps the Metal reflection's bufferDataSize values
++// of a raw MSL compute pipeline to (group, binding) pairs. Slot numbering lives
++// in the Metal backend's mslmap stage layout, which the pipeline exposes by
++// group and binding; core does not duplicate it.
++func rawMSLShaderBindingSizes(native hal.ComputePipelineNative, layouts []*resource.BindGroupLayout) map[ir.ResourceBinding]uint64 {
++	if native == nil || !native.NativeMSL() {
++		return nil
++	}
++	var sizes map[ir.ResourceBinding]uint64
++	for groupIdx, bgl := range layouts {
++		if bgl == nil {
++			continue
++		}
++		for _, entry := range bgl.Entries() {
++			if entry.Buffer == nil {
++				continue
++			}
++			if size, ok := native.BufferDataSize(uint32(groupIdx), entry.Binding); ok {
++				if sizes == nil {
++					sizes = make(map[ir.ResourceBinding]uint64)
++				}
++				sizes[ir.ResourceBinding{Group: uint32(groupIdx), Binding: entry.Binding}] = size
++			}
++		}
++	}
++	return sizes
++}
++
+ // renderPipelineTargets returns the attachment configuration a render
+ // pipeline renders to and whether it writes depth or stencil.
+ // Matches Rust wgpu-core Device::create_render_pipeline (pass_context and
+@@ -1735,8 +1763,14 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
+ 		bgLayouts = layout.BindGroupLayouts()
+ 	}
+ 
+-	// Shader binding sizes of the compute entry point.
++	// Shader binding sizes of the compute entry point. Raw MSL modules have no
++	// naga IR; their sizes come from the Metal pipeline reflection instead.
+ 	shaderBindingSizes := module.BindingSizes(ir.StageCompute, halDesc.Compute.EntryPoint)
++	if module.IsRawMSL() {
++		if native, ok := halPipeline.(hal.ComputePipelineNative); ok {
++			shaderBindingSizes = rawMSLShaderBindingSizes(native, bgLayouts)
++		}
++	}
+ 
+ 	lateGroups := makeLateSizedBufferGroups(shaderBindingSizes, bgLayouts)
+ 
+diff --git a/internal/device/native_msl_test.go b/internal/device/native_msl_test.go
+index 1120541..8cd50f8 100644
+--- a/internal/device/native_msl_test.go
++++ b/internal/device/native_msl_test.go
+@@ -10,12 +10,65 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/naga/ir"
+ 	"github.com/gogpu/naga/valid"
+ 	"github.com/gogpu/wgpu/internal/core"
+ 	"github.com/gogpu/wgpu/internal/hal"
+ 	"github.com/gogpu/wgpu/internal/resource"
+ )
+ 
++type nativeReflectionPipeline struct {
++	sizes map[[2]uint32]uint64
++	slots map[[2]uint32]uint32
++}
++
++func (p *nativeReflectionPipeline) Destroy()        {}
++func (p *nativeReflectionPipeline) NativeMSL() bool { return true }
++func (p *nativeReflectionPipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	v, ok := p.sizes[[2]uint32{group, binding}]
++	return v, ok
++}
++func (p *nativeReflectionPipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	v, ok := p.slots[[2]uint32{group, binding}]
++	return v, ok
++}
++func (p *nativeReflectionPipeline) ThreadExecutionWidth() (uint32, bool)          { return 32, true }
++func (p *nativeReflectionPipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 1024, true }
++
++func TestRawMSLShaderBindingSizes(t *testing.T) {
++	layouts := []*resource.BindGroupLayout{
++		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
++			{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++			{Binding: 2, Visibility: gputypes.ShaderStageFragment, Buffer: &gputypes.BufferBindingLayout{}},
++			{Binding: 3, Visibility: gputypes.ShaderStageCompute, AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{}},
++			{Binding: 4, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++		}),
++		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
++			{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++		}),
++	}
++	native := &nativeReflectionPipeline{sizes: map[[2]uint32]uint64{
++		{0, 0}: 16, {0, 1}: 32, {0, 4}: 64, {1, 0}: 128,
++	}}
++	sizes := rawMSLShaderBindingSizes(native, layouts)
++	want := map[ir.ResourceBinding]uint64{
++		{Group: 0, Binding: 0}: 16,
++		{Group: 0, Binding: 1}: 32,
++		{Group: 0, Binding: 4}: 64,
++		{Group: 1, Binding: 0}: 128,
++	}
++	if len(sizes) != len(want) {
++		t.Fatalf("got %v, want %v", sizes, want)
++	}
++	for rb, w := range want {
++		if got := sizes[rb]; got != w {
++			t.Errorf("%v = %d, want %d", rb, got, w)
++		}
++	}
++}
++
+ func TestCreateShaderModuleRawMSLRequiresNativeBackend(t *testing.T) {
+ 	d := newTestDevice(nil)
+ 	_, err := d.CreateShaderModule(&hal.ShaderModuleDescriptor{
+diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
+index 5e171c6..e97245c 100644
+--- a/internal/hal/metal/device.go
++++ b/internal/hal/metal/device.go
+@@ -1221,6 +1221,9 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal
+ 	if !ok || computeModule == nil {
+ 		return nil, fmt.Errorf("metal: invalid compute shader module")
+ 	}
++	if computeModule.rawMSL {
++		return d.createRawMSLComputePipeline(desc, computeModule, pipeLayout)
++	}
+ 
+ 	// Write the MSL now, because the pipeline layout gives the sizes slot.
+ 	lib, err := d.compileLibrary(computeModule, pipeLayout, librarySpec{
+@@ -1296,6 +1299,90 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal
+ 	}, nil
+ }
+ 
++// createRawMSLComputePipeline builds a compute pipeline from a module compiled
++// directly from raw MSL source. The library is compiled once on the module;
++// this selects the entry point, requests Metal binding reflection, and caches
++// the reflected buffer sizes and hardware threadgroup limits.
++func (d *Device) createRawMSLComputePipeline(desc *hal.ComputePipelineDescriptor, module *ShaderModule, pipeLayout *PipelineLayout) (hal.ComputePipeline, error) {
++	if len(desc.Compute.Constants) > 0 {
++		return nil, fmt.Errorf("metal: raw MSL pipeline does not accept pipeline constants")
++	}
++	if module.rawLibrary == 0 {
++		return nil, fmt.Errorf("metal: raw MSL shader module has no compiled library")
++	}
++
++	entrypointName := desc.Compute.EntryPoint
++	funcName := NSString(entrypointName)
++	computeFunc := MsgSend(module.rawLibrary, Sel("newFunctionWithName:"), uintptr(funcName))
++	Release(funcName)
++	if computeFunc == 0 {
++		return nil, fmt.Errorf("metal: compute function '%s' not found", entrypointName)
++	}
++	defer Release(computeFunc)
++
++	var reflection ID
++	var errorPtr ID
++	var pinner runtime.Pinner
++	pinner.Pin(&reflection)
++	pinner.Pin(&errorPtr)
++	pipelineState := MsgSend(d.raw, Sel("newComputePipelineStateWithFunction:options:reflection:error:"),
++		uintptr(computeFunc),
++		uintptr(mtlPipelineOptionBindingInfo),
++		uintptr(unsafe.Pointer(&reflection)),
++		uintptr(unsafe.Pointer(&errorPtr)))
++	pinner.Unpin()
++
++	if pipelineState == 0 {
++		errMsg := unknownError
++		if errorPtr != 0 {
++			if details := formatNSError(errorPtr); details != "" {
++				errMsg = details
++			}
++		}
++		return nil, fmt.Errorf("metal: failed to create compute pipeline state: %s", errMsg)
++	}
++
++	refl, err := rawMSLReflectionBindings(reflection)
++	if err != nil {
++		Release(pipelineState)
++		return nil, err
++	}
++	sizes, slots, err := mapRawMSLReflection(pipeLayout.stage(stageCompute), refl)
++	if err != nil {
++		Release(pipelineState)
++		return nil, err
++	}
++	execWidth := uint32(MsgSendUint(pipelineState, Sel("threadExecutionWidth")))
++	maxTotal := uint32(MsgSendUint(pipelineState, Sel("maxTotalThreadsPerThreadgroup")))
++	if execWidth == 0 {
++		execWidth = 1
++	}
++	workgroupSize := MTLSize{Width: NSUInteger(execWidth), Height: 1, Depth: 1}
++	if maxTotal > execWidth {
++		workgroupSize.Height = NSUInteger(maxTotal / execWidth)
++	}
++
++	hal.Logger().Debug("metal: raw MSL compute pipeline created",
++		"entryPoint", entrypointName,
++		"execWidth", execWidth,
++		"maxThreads", maxTotal,
++		"bufferBindings", len(sizes),
++	)
++
++	return &ComputePipeline{
++		raw:                           pipelineState,
++		device:                        d,
++		layout:                        pipeLayout,
++		workgroupSize:                 workgroupSize,
++		sizesSlot:                     -1,
++		nativeMSL:                     true,
++		bufferDataSizes:               sizes,
++		bufferSlots:                   slots,
++		threadExecutionWidth:          execWidth,
++		maxTotalThreadsPerThreadgroup: maxTotal,
++	}, nil
++}
++
+ // rawMSLReflection is what MTLComputePipelineReflection reports for raw MSL
+ // bindings: bufferDataSize by Metal buffer slot, and the buffer and
+ // acceleration-structure slots the entry point declares.
+diff --git a/internal/hal/metal/resource.go b/internal/hal/metal/resource.go
+index 8f3080c..33c5a7a 100644
+--- a/internal/hal/metal/resource.go
++++ b/internal/hal/metal/resource.go
+@@ -338,6 +338,58 @@ type ComputePipeline struct {
+ 	// compiled with (mslmap.StageLayout.SizesSlot).
+ 	sizesBindings []ir.ResourceBinding
+ 	sizesSlot     int
++
++	// Native MSL pipeline reflection and hardware thread limits, queried once
++	// at pipeline creation. bufferDataSizes and bufferSlots are keyed by the
++	// pipeline layout's (group, binding) pairs using mslmap's stage layout, the
++	// same slot mapping bind groups and shader compilation use.
++	nativeMSL                     bool
++	bufferDataSizes               map[ir.ResourceBinding]uint64
++	bufferSlots                   map[ir.ResourceBinding]uint32
++	threadExecutionWidth          uint32
++	maxTotalThreadsPerThreadgroup uint32
++}
++
++// NativeMSL reports whether the pipeline came from a raw MSL module.
++func (p *ComputePipeline) NativeMSL() bool {
++	return p != nil && p.nativeMSL
++}
++
++// BufferDataSize returns the Metal reflection's bufferDataSize for the buffer
++// binding at group and binding numbers.
++func (p *ComputePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	if p == nil {
++		return 0, false
++	}
++	size, ok := p.bufferDataSizes[ir.ResourceBinding{Group: group, Binding: binding}]
++	return size, ok
++}
++
++// MetalBufferSlot returns the Metal buffer argument-table slot assigned to the
++// binding at group and binding numbers.
++func (p *ComputePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	if p == nil {
++		return 0, false
++	}
++	slot, ok := p.bufferSlots[ir.ResourceBinding{Group: group, Binding: binding}]
++	return slot, ok
++}
++
++// ThreadExecutionWidth returns the pipeline's threadExecutionWidth.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) {
++	if p == nil || !p.nativeMSL {
++		return 0, false
++	}
++	return p.threadExecutionWidth, true
++}
++
++// MaxTotalThreadsPerThreadgroup returns the pipeline's
++// maxTotalThreadsPerThreadgroup.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) {
++	if p == nil || !p.nativeMSL {
++		return 0, false
++	}
++	return p.maxTotalThreadsPerThreadgroup, true
+ }
+ 
+ // Destroy releases the compute pipeline.
+diff --git a/internal/hal/resource.go b/internal/hal/resource.go
+index 25ae5fd..2a72b3b 100644
+--- a/internal/hal/resource.go
++++ b/internal/hal/resource.go
+@@ -111,6 +111,26 @@ type NativeMSLDevice interface {
+ 	SupportsNativeMSL() bool
+ }
+ 
++// ComputePipelineNative is an optional capability of a compute pipeline
++// created from a raw MSL shader module. It exposes the Metal-native pipeline
++// reflection sizes and hardware threadgroup limits.
++type ComputePipelineNative interface {
++	// NativeMSL reports whether the pipeline came from a raw MSL module.
++	NativeMSL() bool
++	// BufferDataSize returns the Metal reflection's bufferDataSize for the
++	// buffer binding at the given bind group layout group and binding numbers,
++	// if the entry point declares it.
++	BufferDataSize(group, binding uint32) (uint64, bool)
++	// MetalBufferSlot returns the Metal buffer argument-table slot assigned to
++	// the given bind group and binding numbers by the pipeline layout.
++	MetalBufferSlot(group, binding uint32) (uint32, bool)
++	// ThreadExecutionWidth returns the pipeline's threadExecutionWidth.
++	ThreadExecutionWidth() (uint32, bool)
++	// MaxTotalThreadsPerThreadgroup returns the pipeline's
++	// maxTotalThreadsPerThreadgroup.
++	MaxTotalThreadsPerThreadgroup() (uint32, bool)
++}
++
+ // CommandBuffer holds recorded GPU commands.
+ // Command buffers are immutable after encoding and can be submitted to a queue.
+ type CommandBuffer interface {
+diff --git a/internal/pipeline/native_msl_test.go b/internal/pipeline/native_msl_test.go
+new file mode 100644
+index 0000000..9d2568b
+--- /dev/null
++++ b/internal/pipeline/native_msl_test.go
+@@ -0,0 +1,63 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package pipeline
++
++import (
++	"testing"
++
++	"github.com/gogpu/wgpu/internal/hal"
++)
++
++type nativeMSLPipeline struct {
++	hal.ComputePipeline
++}
++
++func (p *nativeMSLPipeline) Destroy()        {}
++func (p *nativeMSLPipeline) NativeMSL() bool { return true }
++func (p *nativeMSLPipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	return uint64(binding)*16 + uint64(group), binding < 3
++}
++func (p *nativeMSLPipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	return group*10 + binding, binding < 3
++}
++func (p *nativeMSLPipeline) ThreadExecutionWidth() (uint32, bool)          { return 32, true }
++func (p *nativeMSLPipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 1024, true }
++
++func TestComputePipelineNativeGetters(t *testing.T) {
++	cp := NewComputePipeline(&ComputePipelineInit{HAL: &nativeMSLPipeline{}})
++	if !cp.NativeMSL() {
++		t.Error("NativeMSL() = false, want true")
++	}
++	if size, ok := cp.BufferDataSize(1, 2); !ok || size != 33 {
++		t.Errorf("BufferDataSize(1, 2) = (%d, %v), want (33, true)", size, ok)
++	}
++	if _, ok := cp.BufferDataSize(0, 3); ok {
++		t.Error("BufferDataSize(0, 3) should be absent")
++	}
++	if slot, ok := cp.MetalBufferSlot(1, 2); !ok || slot != 12 {
++		t.Errorf("MetalBufferSlot(1, 2) = (%d, %v), want (12, true)", slot, ok)
++	}
++	if _, ok := cp.MetalBufferSlot(0, 3); ok {
++		t.Error("MetalBufferSlot(0, 3) should be absent")
++	}
++	if w, ok := cp.ThreadExecutionWidth(); !ok || w != 32 {
++		t.Errorf("ThreadExecutionWidth() = (%d, %v), want (32, true)", w, ok)
++	}
++	if m, ok := cp.MaxTotalThreadsPerThreadgroup(); !ok || m != 1024 {
++		t.Errorf("MaxTotalThreadsPerThreadgroup() = (%d, %v), want (1024, true)", m, ok)
++	}
++
++	var zero *ComputePipeline
++	if zero.NativeMSL() {
++		t.Error("nil pipeline NativeMSL should be false")
++	}
++	if _, ok := zero.BufferDataSize(0, 0); ok {
++		t.Error("nil pipeline BufferDataSize should be absent")
++	}
++	if _, ok := zero.MetalBufferSlot(0, 0); ok {
++		t.Error("nil pipeline MetalBufferSlot should be absent")
++	}
++}
+diff --git a/internal/pipeline/pipeline_browser.go b/internal/pipeline/pipeline_browser.go
+index 867c978..7106fac 100644
+--- a/internal/pipeline/pipeline_browser.go
++++ b/internal/pipeline/pipeline_browser.go
+@@ -85,6 +85,22 @@ func (p *ComputePipeline) IsReleased() bool {
+ 	return p != nil && p.released != nil && p.released.Load()
+ }
+ 
++// NativeMSL reports whether the pipeline came from raw MSL source. The browser
++// backend has no raw MSL path.
++func (p *ComputePipeline) NativeMSL() bool { return false }
++
++// BufferDataSize returns no reflection sizes on the browser backend.
++func (p *ComputePipeline) BufferDataSize(uint32, uint32) (uint64, bool) { return 0, false }
++
++// MetalBufferSlot returns no Metal slot mapping on the browser backend.
++func (p *ComputePipeline) MetalBufferSlot(uint32, uint32) (uint32, bool) { return 0, false }
++
++// ThreadExecutionWidth returns no thread limits on the browser backend.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) { return 0, false }
++
++// MaxTotalThreadsPerThreadgroup returns no thread limits on the browser backend.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 0, false }
++
+ // GetBindGroupLayout returns the bind group layout at the given index.
+ // This wraps GPUComputePipeline.getBindGroupLayout(index) for "auto" layouts.
+ func (p *ComputePipeline) GetBindGroupLayout(index uint32) *resource.BindGroupLayout {
+diff --git a/internal/pipeline/pipeline_native.go b/internal/pipeline/pipeline_native.go
+index ffc28f1..7a2ed5a 100644
+--- a/internal/pipeline/pipeline_native.go
++++ b/internal/pipeline/pipeline_native.go
+@@ -504,6 +504,66 @@ func (p *ComputePipeline) LateSizedBufferGroups() [core.MaxBindGroups]LateSizedB
+ 	return p.lateSizedBufferGroups
+ }
+ 
++// NativeMSL reports whether the HAL pipeline came from raw MSL source.
++func (p *ComputePipeline) NativeMSL() bool {
++	if p == nil {
++		return false
++	}
++	native, ok := p.hal.(hal.ComputePipelineNative)
++	return ok && native.NativeMSL()
++}
++
++// BufferDataSize returns the native Metal reflection bufferDataSize for the
++// buffer binding at a bind group and binding number.
++func (p *ComputePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	if p == nil {
++		return 0, false
++	}
++	native, ok := p.hal.(hal.ComputePipelineNative)
++	if !ok {
++		return 0, false
++	}
++	return native.BufferDataSize(group, binding)
++}
++
++// MetalBufferSlot returns the Metal buffer argument-table slot assigned to a
++// bind group and binding number.
++func (p *ComputePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	if p == nil {
++		return 0, false
++	}
++	native, ok := p.hal.(hal.ComputePipelineNative)
++	if !ok {
++		return 0, false
++	}
++	return native.MetalBufferSlot(group, binding)
++}
++
++// ThreadExecutionWidth returns the native pipeline's threadExecutionWidth.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) {
++	if p == nil {
++		return 0, false
++	}
++	native, ok := p.hal.(hal.ComputePipelineNative)
++	if !ok {
++		return 0, false
++	}
++	return native.ThreadExecutionWidth()
++}
++
++// MaxTotalThreadsPerThreadgroup returns the native pipeline's
++// maxTotalThreadsPerThreadgroup.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) {
++	if p == nil {
++		return 0, false
++	}
++	native, ok := p.hal.(hal.ComputePipelineNative)
++	if !ok {
++		return 0, false
++	}
++	return native.MaxTotalThreadsPerThreadgroup()
++}
++
+ // Ref returns the GPU-aware reference counter, or nil.
+ func (p *ComputePipeline) Ref() *core.ResourceRef {
+ 	if p == nil {
+diff --git a/internal/pipeline/pipeline_rust.go b/internal/pipeline/pipeline_rust.go
+index c98c926..448489f 100644
+--- a/internal/pipeline/pipeline_rust.go
++++ b/internal/pipeline/pipeline_rust.go
+@@ -80,6 +80,22 @@ func (p *ComputePipeline) IsReleased() bool {
+ 	return p != nil && p.released != nil && p.released.Load()
+ }
+ 
++// NativeMSL reports whether the pipeline came from raw MSL source. The Rust
++// backend has no raw MSL path.
++func (p *ComputePipeline) NativeMSL() bool { return false }
++
++// BufferDataSize returns no reflection sizes on the Rust backend.
++func (p *ComputePipeline) BufferDataSize(uint32, uint32) (uint64, bool) { return 0, false }
++
++// MetalBufferSlot returns no Metal slot mapping on the Rust backend.
++func (p *ComputePipeline) MetalBufferSlot(uint32, uint32) (uint32, bool) { return 0, false }
++
++// ThreadExecutionWidth returns no thread limits on the Rust backend.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) { return 0, false }
++
++// MaxTotalThreadsPerThreadgroup returns no thread limits on the Rust backend.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 0, false }
++
+ // Release destroys the compute pipeline.
+ func (p *ComputePipeline) Release() {
+ 	if p.released == nil || !p.released.CompareAndSwap(false, true) {
+diff --git a/native_msl_pipeline_test.go b/native_msl_pipeline_test.go
+new file mode 100644
+index 0000000..5ea2557
+--- /dev/null
++++ b/native_msl_pipeline_test.go
+@@ -0,0 +1,66 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package wgpu
++
++import (
++	"testing"
++
++	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/pipeline"
++)
++
++type publicNativePipeline struct {
++	hal.ComputePipeline
++}
++
++func (p *publicNativePipeline) Destroy()        {}
++func (p *publicNativePipeline) NativeMSL() bool { return true }
++func (p *publicNativePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	return uint64(group)*100 + uint64(binding) + 8, binding < 2
++}
++func (p *publicNativePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	return group*10 + binding, binding < 2
++}
++func (p *publicNativePipeline) ThreadExecutionWidth() (uint32, bool) { return 32, true }
++func (p *publicNativePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) {
++	return 1024, true
++}
++
++func TestPublicComputePipelineNativeGetters(t *testing.T) {
++	cp := &ComputePipeline{impl: pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{HAL: &publicNativePipeline{}})}
++	if !cp.NativeMSL() {
++		t.Error("NativeMSL() = false, want true")
++	}
++	if size, ok := cp.BufferDataSize(0, 1); !ok || size != 9 {
++		t.Errorf("BufferDataSize(0, 1) = (%d, %v), want (9, true)", size, ok)
++	}
++	if _, ok := cp.BufferDataSize(0, 2); ok {
++		t.Error("BufferDataSize(0, 2) should be absent")
++	}
++	if slot, ok := cp.MetalBufferSlot(1, 1); !ok || slot != 11 {
++		t.Errorf("MetalBufferSlot(1, 1) = (%d, %v), want (11, true)", slot, ok)
++	}
++	if _, ok := cp.MetalBufferSlot(0, 2); ok {
++		t.Error("MetalBufferSlot(0, 2) should be absent")
++	}
++	if w, ok := cp.ThreadExecutionWidth(); !ok || w != 32 {
++		t.Errorf("ThreadExecutionWidth() = (%d, %v), want (32, true)", w, ok)
++	}
++	if m, ok := cp.MaxTotalThreadsPerThreadgroup(); !ok || m != 1024 {
++		t.Errorf("MaxTotalThreadsPerThreadgroup() = (%d, %v), want (1024, true)", m, ok)
++	}
++
++	var zero ComputePipeline
++	if zero.NativeMSL() {
++		t.Error("zero pipeline NativeMSL should be false")
++	}
++	if _, ok := zero.BufferDataSize(0, 0); ok {
++		t.Error("zero pipeline BufferDataSize should be absent")
++	}
++	if _, ok := zero.MetalBufferSlot(0, 0); ok {
++		t.Error("zero pipeline MetalBufferSlot should be absent")
++	}
++}
+diff --git a/pipeline.go b/pipeline.go
+index a1258ba..680902c 100644
+--- a/pipeline.go
++++ b/pipeline.go
+@@ -57,3 +57,49 @@ func (p *ComputePipeline) Release() {
+ 	}
+ 	p.impl.Release()
+ }
++
++// NativeMSL reports whether the compute pipeline was created from raw MSL.
++func (p *ComputePipeline) NativeMSL() bool {
++	if p.impl == nil {
++		return false
++	}
++	return p.impl.NativeMSL()
++}
++
++// BufferDataSize returns the native Metal reflection bufferDataSize for the
++// buffer binding at the given bind group and binding numbers, and whether the
++// backend reports reflection sizes. This is a Metal raw-MSL extension.
++func (p *ComputePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	if p.impl == nil {
++		return 0, false
++	}
++	return p.impl.BufferDataSize(group, binding)
++}
++
++// MetalBufferSlot returns the Metal buffer argument-table slot that the
++// pipeline layout assigns to the given bind group and binding numbers, and
++// whether the backend reports it. This is a Metal raw-MSL extension.
++func (p *ComputePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	if p.impl == nil {
++		return 0, false
++	}
++	return p.impl.MetalBufferSlot(group, binding)
++}
++
++// ThreadExecutionWidth returns the native pipeline's threadExecutionWidth and
++// whether the backend reports it.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) {
++	if p.impl == nil {
++		return 0, false
++	}
++	return p.impl.ThreadExecutionWidth()
++}
++
++// MaxTotalThreadsPerThreadgroup returns the native pipeline's
++// maxTotalThreadsPerThreadgroup and whether the backend reports it.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) {
++	if p.impl == nil {
++		return 0, false
++	}
++	return p.impl.MaxTotalThreadsPerThreadgroup()
++}
+diff --git a/pipeline_browser.go b/pipeline_browser.go
+index aed05fb..9b23662 100644
+--- a/pipeline_browser.go
++++ b/pipeline_browser.go
+@@ -77,3 +77,22 @@ func (p *ComputePipeline) Release() {
+ 	}
+ 	p.impl.Release()
+ }
++
++// NativeMSL reports whether the pipeline came from raw MSL source.
++func (p *ComputePipeline) NativeMSL() bool { return false }
++
++// BufferDataSize returns no reflection sizes on the browser backend.
++func (p *ComputePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	return 0, false
++}
++
++// MetalBufferSlot returns no Metal slot mapping on the browser backend.
++func (p *ComputePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	return 0, false
++}
++
++// ThreadExecutionWidth returns no thread limits on the browser backend.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) { return 0, false }
++
++// MaxTotalThreadsPerThreadgroup returns no thread limits on the browser backend.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 0, false }
+diff --git a/pipeline_rust.go b/pipeline_rust.go
+index 216a8a2..89b0b16 100644
+--- a/pipeline_rust.go
++++ b/pipeline_rust.go
+@@ -45,3 +45,18 @@ func (p *ComputePipeline) Release() {
+ 	}
+ 	p.impl.Release()
+ }
++
++// NativeMSL reports whether the pipeline came from raw MSL source.
++func (p *ComputePipeline) NativeMSL() bool { return false }
++
++// BufferDataSize returns no reflection sizes on the Rust backend.
++func (p *ComputePipeline) BufferDataSize(group, binding uint32) (uint64, bool) { return 0, false }
++
++// MetalBufferSlot returns no Metal slot mapping on the Rust backend.
++func (p *ComputePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) { return 0, false }
++
++// ThreadExecutionWidth returns no thread limits on the Rust backend.
++func (p *ComputePipeline) ThreadExecutionWidth() (uint32, bool) { return 0, false }
++
++// MaxTotalThreadsPerThreadgroup returns no thread limits on the Rust backend.
++func (p *ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 0, false }
+diff --git a/tools/apigolden/testdata/api_rust.txt b/tools/apigolden/testdata/api_rust.txt
+index dcc63bc..625b6e1 100644
+--- a/tools/apigolden/testdata/api_rust.txt
++++ b/tools/apigolden/testdata/api_rust.txt
+@@ -212,7 +212,12 @@ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+ 
+ type ComputePipeline struct {
+ }
++method (*ComputePipeline) BufferDataSize(group uint32, binding uint32) (uint64, bool)
++method (*ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool)
++method (*ComputePipeline) MetalBufferSlot(group uint32, binding uint32) (uint32, bool)
++method (*ComputePipeline) NativeMSL() bool
+ method (*ComputePipeline) Release()
++method (*ComputePipeline) ThreadExecutionWidth() (uint32, bool)
+ 
+ type ComputePipelineDescriptor struct {
+     Label string
+@@ -678,6 +683,7 @@ type ShaderModuleDescriptor struct {
+     Label string
+     WGSL string
+     SPIRV []uint32
++    MSL string
+ }
+ 
+ const ShaderStageCompute github.com/gogpu/gputypes.ShaderStage = 4
+diff --git a/tools/apigolden/testdata/api_wasm.txt b/tools/apigolden/testdata/api_wasm.txt
+index 89e53b3..93dc05a 100644
+--- a/tools/apigolden/testdata/api_wasm.txt
++++ b/tools/apigolden/testdata/api_wasm.txt
+@@ -212,8 +212,13 @@ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+ 
+ type ComputePipeline struct {
+ }
++method (*ComputePipeline) BufferDataSize(group uint32, binding uint32) (uint64, bool)
+ method (*ComputePipeline) GetBindGroupLayout(index uint32) *BindGroupLayout
++method (*ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool)
++method (*ComputePipeline) MetalBufferSlot(group uint32, binding uint32) (uint32, bool)
++method (*ComputePipeline) NativeMSL() bool
+ method (*ComputePipeline) Release()
++method (*ComputePipeline) ThreadExecutionWidth() (uint32, bool)
+ 
+ type ComputePipelineDescriptor struct {
+     Label string
+@@ -671,6 +676,7 @@ type ShaderModuleDescriptor struct {
+     Label string
+     WGSL string
+     SPIRV []uint32
++    MSL string
+ }
+ 
+ const ShaderStageCompute github.com/gogpu/gputypes.ShaderStage = 4
+diff --git a/tools/apigolden/testdata/api_windows.txt b/tools/apigolden/testdata/api_windows.txt
+index 00cf17f..ff1c886 100644
+--- a/tools/apigolden/testdata/api_windows.txt
++++ b/tools/apigolden/testdata/api_windows.txt
+@@ -220,7 +220,12 @@ type ComputePassTimestampWrites struct {
+ 
+ type ComputePipeline struct {
+ }
++method (*ComputePipeline) BufferDataSize(group uint32, binding uint32) (uint64, bool)
++method (*ComputePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool)
++method (*ComputePipeline) MetalBufferSlot(group uint32, binding uint32) (uint32, bool)
++method (*ComputePipeline) NativeMSL() bool
+ method (*ComputePipeline) Release()
++method (*ComputePipeline) ThreadExecutionWidth() (uint32, bool)
+ 
+ type ComputePipelineDescriptor struct {
+     Label string
+@@ -747,6 +752,7 @@ type ShaderModuleDescriptor struct {
+     Label string
+     WGSL string
+     SPIRV []uint32
++    MSL string
+ }
+ 
+ const ShaderStageCompute github.com/gogpu/gputypes.ShaderStage = 4

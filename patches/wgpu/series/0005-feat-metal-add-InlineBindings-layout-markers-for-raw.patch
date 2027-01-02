@@ -1,0 +1,902 @@
+From 96c56054dabd6656f87bafdaef98c23a9e84411a Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:53:15 -0800
+Subject: [PATCH 5/8] feat(metal): add InlineBindings layout markers for raw
+ MSL placeholders
+
+---
+ descriptor.go                            |  13 +-
+ descriptor_browser.go                    |   3 +
+ descriptor_drift_test.go                 |   2 +-
+ descriptor_roundtrip_test.go             |  14 +-
+ descriptor_rust.go                       |   3 +
+ descriptor_test.go                       |  12 +-
+ device_browser.go                        |   3 +
+ device_rust.go                           |   3 +
+ docs/NATIVE-MSL.md                       |  10 +
+ internal/core/error.go                   |   6 +
+ internal/device/device_native.go         | 122 ++++++++--
+ internal/device/native_msl_test.go       | 276 ++++++++++++++++++++++-
+ internal/hal/descriptor.go               |   5 +
+ internal/resource/bind_native.go         |  60 ++++-
+ tools/apigolden/testdata/api_rust.txt    |   1 +
+ tools/apigolden/testdata/api_wasm.txt    |   1 +
+ tools/apigolden/testdata/api_windows.txt |   1 +
+ 17 files changed, 507 insertions(+), 28 deletions(-)
+
+diff --git a/descriptor.go b/descriptor.go
+index 275a8ca..b80de8d 100644
+--- a/descriptor.go
++++ b/descriptor.go
+@@ -246,13 +246,22 @@ func (d *CommandEncoderDescriptor) toHAL() *hal.CommandEncoderDescriptor {
+ type BindGroupLayoutDescriptor struct {
+ 	Label   string
+ 	Entries []gputypes.BindGroupLayoutEntry
++	// InlineBindings lists binding numbers whose layout entries are placeholder
++	// buffer entries for inline bytes supplied by ComputePassEncoder.SetBytes on
++	// a Metal raw MSL compute pipeline. Bind groups created from this layout
++	// omit entries for these bindings, and raw MSL reflection/late-size
++	// validation skips them. Such a layout is only valid for raw MSL compute
++	// pipelines on the Metal backend; non-Metal native devices, Rust and
++	// browser refuse it.
++	InlineBindings []uint32
+ }
+ 
+ // toHAL converts a BindGroupLayoutDescriptor to a hal.BindGroupLayoutDescriptor.
+ func (d *BindGroupLayoutDescriptor) toHAL() *hal.BindGroupLayoutDescriptor {
+ 	return &hal.BindGroupLayoutDescriptor{
+-		Label:   d.Label,
+-		Entries: d.Entries,
++		Label:          d.Label,
++		Entries:        d.Entries,
++		InlineBindings: append([]uint32(nil), d.InlineBindings...),
+ 	}
+ }
+ 
+diff --git a/descriptor_browser.go b/descriptor_browser.go
+index 6a3330a..13606d6 100644
+--- a/descriptor_browser.go
++++ b/descriptor_browser.go
+@@ -106,6 +106,9 @@ type CommandEncoderDescriptor struct {
+ type BindGroupLayoutDescriptor struct {
+ 	Label   string
+ 	Entries []gputypes.BindGroupLayoutEntry
++	// InlineBindings lists Metal raw MSL inline placeholder bindings; refused
++	// on the browser backend.
++	InlineBindings []uint32
+ }
+ 
+ // BindGroupDescriptor describes a bind group.
+diff --git a/descriptor_drift_test.go b/descriptor_drift_test.go
+index ce74bc0..89dd8a2 100644
+--- a/descriptor_drift_test.go
++++ b/descriptor_drift_test.go
+@@ -419,7 +419,7 @@ var commandEncoderDescriptorDrift = DriftSpec{
+ // BindGroupLayoutDescriptor — PURE (descriptor.go:244-249). Entries is a
+ // gputypes slice shared by both sides, hence one leaf (rule 5).
+ var bindGroupLayoutDescriptorDrift = DriftSpec{
+-	Mappings: same("Label", "Entries"),
++	Mappings: same("Label", "Entries", "InlineBindings"),
+ }
+ 
+ // StencilFaceState — PURE (descriptor.go:295-297). Value-in-parent pair.
+diff --git a/descriptor_roundtrip_test.go b/descriptor_roundtrip_test.go
+index c5a1ca9..bd2d10f 100644
+--- a/descriptor_roundtrip_test.go
++++ b/descriptor_roundtrip_test.go
+@@ -344,7 +344,11 @@ func commandEncoderDescriptorFromHAL(h *hal.CommandEncoderDescriptor) CommandEnc
+ }
+ 
+ func bindGroupLayoutDescriptorFromHAL(h *hal.BindGroupLayoutDescriptor) BindGroupLayoutDescriptor {
+-	return BindGroupLayoutDescriptor{Label: h.Label, Entries: copyBindGroupLayoutEntries(h.Entries)}
++	return BindGroupLayoutDescriptor{
++		Label:          h.Label,
++		Entries:        copyBindGroupLayoutEntries(h.Entries),
++		InlineBindings: copySlice(h.InlineBindings),
++	}
+ }
+ 
+ func stencilFaceStateFromHAL(h *hal.StencilFaceState) StencilFaceState {
+@@ -512,6 +516,14 @@ func TestReverseConversionDoesNotAlias(t *testing.T) {
+ 				t.Error("Entries aliases the mirror")
+ 			}
+ 		}},
++		{"BindGroupLayoutDescriptor.InlineBindings", func() {
++			mirror := &hal.BindGroupLayoutDescriptor{InlineBindings: []uint32{3}}
++			public := bindGroupLayoutDescriptorFromHAL(mirror)
++			public.InlineBindings[0] = 4
++			if mirror.InlineBindings[0] != 3 {
++				t.Error("InlineBindings aliases the mirror")
++			}
++		}},
+ 		{"RenderPipelineDescriptor.VertexConstants", func() {
+ 			mirror := &hal.RenderPipelineDescriptor{Vertex: hal.VertexState{Constants: map[string]float64{"a": 1}}}
+ 			public := renderPipelineDescriptorFromHAL(mirror)
+diff --git a/descriptor_rust.go b/descriptor_rust.go
+index 845e906..623d16f 100644
+--- a/descriptor_rust.go
++++ b/descriptor_rust.go
+@@ -195,6 +195,9 @@ type RenderPassDepthStencilAttachment struct {
+ type BindGroupLayoutDescriptor struct {
+ 	Label   string
+ 	Entries []gputypes.BindGroupLayoutEntry
++	// InlineBindings lists Metal raw MSL inline placeholder bindings; refused
++	// on the Rust backend.
++	InlineBindings []uint32
+ }
+ 
+ // PipelineLayoutDescriptor describes a pipeline layout.
+diff --git a/descriptor_test.go b/descriptor_test.go
+index b589c56..9b085df 100644
+--- a/descriptor_test.go
++++ b/descriptor_test.go
+@@ -190,8 +190,9 @@ func TestCommandEncoderDescriptorToHAL(t *testing.T) {
+ 
+ func TestBindGroupLayoutDescriptorToHAL(t *testing.T) {
+ 	desc := BindGroupLayoutDescriptor{
+-		Label:   "test-bgl",
+-		Entries: []gputypes.BindGroupLayoutEntry{},
++		Label:          "test-bgl",
++		Entries:        []gputypes.BindGroupLayoutEntry{},
++		InlineBindings: []uint32{2},
+ 	}
+ 	halDesc := desc.toHAL()
+ 	if halDesc.Label != desc.Label {
+@@ -200,6 +201,13 @@ func TestBindGroupLayoutDescriptorToHAL(t *testing.T) {
+ 	if len(halDesc.Entries) != 0 {
+ 		t.Errorf("Entries length = %d, want 0", len(halDesc.Entries))
+ 	}
++	if len(halDesc.InlineBindings) != 1 || halDesc.InlineBindings[0] != 2 {
++		t.Errorf("InlineBindings = %v, want [2]", halDesc.InlineBindings)
++	}
++	desc.InlineBindings[0] = 9
++	if halDesc.InlineBindings[0] != 2 {
++		t.Error("InlineBindings aliases the descriptor")
++	}
+ }
+ 
+ func TestTextureViewDescriptorToHAL(t *testing.T) {
+diff --git a/device_browser.go b/device_browser.go
+index 7ffcadb..d0ac26b 100644
+--- a/device_browser.go
++++ b/device_browser.go
+@@ -172,6 +172,9 @@ func (d *Device) CreateBindGroupLayout(desc *BindGroupLayoutDescriptor) (*BindGr
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("wgpu: bind group layout descriptor is nil")
+ 	}
++	if len(desc.InlineBindings) > 0 {
++		return nil, fmt.Errorf("wgpu: bind group layout InlineBindings require the Metal backend")
++	}
+ 	entries, err := convertBindGroupLayoutEntries(desc.Entries)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/device_rust.go b/device_rust.go
+index 88d6e29..2d34b97 100644
+--- a/device_rust.go
++++ b/device_rust.go
+@@ -139,6 +139,9 @@ func (d *Device) CreateBindGroupLayout(desc *BindGroupLayoutDescriptor) (*BindGr
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("wgpu: bind group layout descriptor is nil")
+ 	}
++	if len(desc.InlineBindings) > 0 {
++		return nil, fmt.Errorf("wgpu: bind group layout InlineBindings require the Metal backend")
++	}
+ 	rEntries := make([]rwgpu.BindGroupLayoutEntry, len(desc.Entries))
+ 	for i, e := range desc.Entries {
+ 		if e.AccelerationStructure != nil {
+diff --git a/docs/NATIVE-MSL.md b/docs/NATIVE-MSL.md
+index 6a97e3b..9442a9e 100644
+--- a/docs/NATIVE-MSL.md
++++ b/docs/NATIVE-MSL.md
+@@ -36,6 +36,16 @@ address `(group, binding)` entries. Metal assigns slots with the shared
+ compute-visible buffer and acceleration-structure entries take consecutive buffer
+ slots group by group in binding order.
+ 
++`BindGroupLayoutDescriptor.InlineBindings` marks compute-visible, non-dynamic
++placeholder buffer entries that will be supplied via `SetBytes`:
++
++- Bind groups created from that layout omit marked entries from validation and
++  HAL resources (no dummy GPU buffer allocation or bind-group traffic).
++- Reflection still validates slot coverage, while late-sized buffer validation
++  skips marked inline entries.
++- Non-raw compute pipelines and non-Metal/Rust/browser backends refuse
++  `InlineBindings`.
++
+ At pipeline creation the Metal backend maps reflection `bufferDataSize` values to
+ the layout's `(group, binding)` pairs through `mslmap` and rejects uncovered or
+ wrong-kind declared slots with an explicit error. Core does not duplicate slot
+diff --git a/internal/core/error.go b/internal/core/error.go
+index c58f27a..a41b73d 100644
+--- a/internal/core/error.go
++++ b/internal/core/error.go
+@@ -940,6 +940,10 @@ const (
+ 	// constants are invalid (an empty key, NaN or an infinity) or do not
+ 	// apply to the module's overrides. Cause holds the reason.
+ 	CreateComputePipelineErrorPipelineConstants
++	// CreateComputePipelineErrorInlineBindingsRequireRawMSL indicates the
++	// pipeline layout has InlineBindings placeholders but the shader module is
++	// not raw MSL.
++	CreateComputePipelineErrorInlineBindingsRequireRawMSL
+ )
+ 
+ // CreateComputePipelineError represents an error during compute pipeline creation.
+@@ -991,6 +995,8 @@ func (e *CreateComputePipelineError) Error() string {
+ 			label, e.WorkgroupStorage, e.Limit)
+ 	case CreateComputePipelineErrorPipelineConstants:
+ 		return fmt.Sprintf("compute pipeline %q: %v", label, e.Cause)
++	case CreateComputePipelineErrorInlineBindingsRequireRawMSL:
++		return fmt.Sprintf("compute pipeline %q: layout InlineBindings require a raw MSL shader module", label)
+ 	default:
+ 		return fmt.Sprintf("compute pipeline %q: unknown error", label)
+ 	}
+diff --git a/internal/device/device_native.go b/internal/device/device_native.go
+index 201be59..74a4e08 100644
+--- a/internal/device/device_native.go
++++ b/internal/device/device_native.go
+@@ -756,6 +756,15 @@ func (d *Device) createBindGroupLayout(halDesc *hal.BindGroupLayoutDescriptor, r
+ 	if err := validateBindGroupLayoutAccelerationStructures(halDesc, d.core.Features); err != nil {
+ 		return nil, err
+ 	}
++	if err := validateBindGroupLayoutInlineBindings(halDesc); err != nil {
++		return nil, err
++	}
++	if len(halDesc.InlineBindings) > 0 {
++		cap, ok := halDevice.(hal.NativeMSLDevice)
++		if !ok || !cap.SupportsNativeMSL() {
++			return nil, fmt.Errorf("wgpu: bind group layout %q: InlineBindings requires a backend with native MSL support", halDesc.Label)
++		}
++	}
+ 
+ 	if !d.beginChildCreation() {
+ 		return nil, core.ErrReleased
+@@ -771,6 +780,7 @@ func (d *Device) createBindGroupLayout(halDesc *hal.BindGroupLayoutDescriptor, r
+ 	entriesCopy := make([]gputypes.BindGroupLayoutEntry, len(halDesc.Entries))
+ 	copy(entriesCopy, halDesc.Entries)
+ 	layout := resource.NewBindGroupLayout(halLayout, d, entriesCopy)
++	layout.SetInlineBindings(halDesc.InlineBindings)
+ 	if !register {
+ 		if !d.commitUnregisteredChildCreation(core.ChildKindBindGroupLayout, halDesc.Label) {
+ 			layout.SettleChild()
+@@ -911,12 +921,43 @@ func (d *Device) CreateBindGroup(desc *BindGroupDescriptor) (*resource.BindGroup
+ 		return nil, core.ErrReleased
+ 	}
+ 
+-	if err := validateBindGroupAccelerationStructures(desc, d.core); err != nil {
++	fullLayoutEntries := desc.Layout.Entries()
++	validationLayoutEntries := fullLayoutEntries
++	effectiveEntries := desc.Entries
++	inlineBindings := desc.Layout.InlineBindings()
++	if len(inlineBindings) > 0 {
++		inline := make(map[uint32]bool, len(inlineBindings))
++		for _, binding := range inlineBindings {
++			inline[binding] = true
++		}
++		filtered := make([]BindGroupEntry, 0, len(desc.Entries))
++		for _, entry := range desc.Entries {
++			if !inline[entry.Binding] {
++				filtered = append(filtered, entry)
++			}
++		}
++		effectiveEntries = filtered
++		filteredLayout := make([]gputypes.BindGroupLayoutEntry, 0, len(fullLayoutEntries))
++		for _, layoutEntry := range fullLayoutEntries {
++			if !inline[layoutEntry.Binding] {
++				filteredLayout = append(filteredLayout, layoutEntry)
++			}
++		}
++		validationLayoutEntries = filteredLayout
++	}
++
++	effectiveDesc := desc
++	if len(effectiveEntries) != len(desc.Entries) {
++		copyDesc := *desc
++		copyDesc.Entries = effectiveEntries
++		effectiveDesc = &copyDesc
++	}
++	if err := validateBindGroupAccelerationStructures(effectiveDesc, d.core); err != nil {
+ 		return nil, err
+ 	}
+ 
+-	halEntries := make([]gputypes.BindGroupEntry, len(desc.Entries))
+-	for i, entry := range desc.Entries {
++	halEntries := make([]gputypes.BindGroupEntry, len(effectiveEntries))
++	for i, entry := range effectiveEntries {
+ 		if entry.TextureView != nil && entry.TextureView.ResolveHAL() == nil {
+ 			return nil, core.ErrReleased
+ 		}
+@@ -934,9 +975,9 @@ func (d *Device) CreateBindGroup(desc *BindGroupDescriptor) (*resource.BindGroup
+ 		Entries: halEntries,
+ 	}
+ 
+-	bufferInfos, samplerInfos, textureInfos := buildBindGroupValidationInfos(desc.Entries)
++	bufferInfos, samplerInfos, textureInfos := buildBindGroupValidationInfos(effectiveEntries)
+ 
+-	if err := core.ValidateBindGroupDescriptor(halDesc, desc.Layout.Entries(), bufferInfos, samplerInfos, textureInfos, d.core.Limits, d.core.Features); err != nil {
++	if err := core.ValidateBindGroupDescriptor(halDesc, validationLayoutEntries, bufferInfos, samplerInfos, textureInfos, d.core.Limits, d.core.Features); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -956,18 +997,20 @@ func (d *Device) CreateBindGroup(desc *BindGroupDescriptor) (*resource.BindGroup
+ 	}
+ 	// Build late buffer binding info for layout entries with MinBindingSize == 0.
+ 	// Matches Rust wgpu-core's BindGroup.late_buffer_binding_infos population
+-	// in Device::create_bind_group (binding_model.rs:1187-1189).
+-	lateInfos := buildLateBufferBindingInfos(desc.Layout.Entries(), desc.Entries)
++	// in Device::create_bind_group (binding_model.rs:1187-1189). Inline
++	// placeholder entries stay in position with bound size 0; their pipeline
++	// expectation is also 0.
++	lateInfos := buildLateBufferBindingInfos(fullLayoutEntries, effectiveEntries)
+ 
+ 	// Collect buffer and texture references for submit-time validation (VAL-A6).
+-	boundBuffers, boundTextures := collectBindGroupResources(desc.Entries)
++	boundBuffers, boundTextures := collectBindGroupResources(effectiveEntries)
+ 
+ 	// The bind group keeps its texture views, their textures and its samplers
+ 	// alive until its HAL bind group is destroyed, as Rust wgpu-core's BindGroup
+ 	// holds an Arc of each (VUID-vkDestroySampler-sampler-01082). Clone under
+ 	// the creation barrier so a sweep cannot destroy the group before the
+ 	// held refs exist.
+-	heldRefs := cloneBindGroupResourceRefs(desc.Entries)
++	heldRefs := cloneBindGroupResourceRefs(effectiveEntries)
+ 	bgRef := core.NewResourceRef("BindGroup:"+desc.Label, nil)
+ 	bg := resource.NewBindGroup(&resource.BindGroupInit{
+ 		Label:                  desc.Label,
+@@ -975,13 +1018,13 @@ func (d *Device) CreateBindGroup(desc *BindGroupDescriptor) (*resource.BindGroup
+ 		Device:                 d,
+ 		Layout:                 desc.Layout,
+ 		LateBufferBindingInfos: lateInfos,
+-		DynamicBindings:        buildDynamicBindings(desc.Layout.Entries(), desc.Entries),
++		DynamicBindings:        buildDynamicBindings(fullLayoutEntries, effectiveEntries),
+ 		Ref:                    bgRef,
+ 		HeldRefs:               heldRefs,
+ 		BoundBuffers:           boundBuffers,
+ 		BoundTextures:          boundTextures,
+-		BoundTlases:            collectBindGroupTlases(desc.Entries),
+-		Usages:                 buildBindGroupUsages(desc.Layout.Entries(), desc.Entries),
++		BoundTlases:            collectBindGroupTlases(effectiveEntries),
++		Usages:                 buildBindGroupUsages(fullLayoutEntries, effectiveEntries),
+ 	})
+ 	committed, ok := d.commitChildCreation(core.ChildKindBindGroup, desc.Label, bg)
+ 	if !ok {
+@@ -1163,6 +1206,39 @@ func validateBindGroupLayoutAccelerationStructures(desc *hal.BindGroupLayoutDesc
+ 	return nil
+ }
+ 
++// validateBindGroupLayoutInlineBindings checks that every InlineBindings
++// marker names a compute-visible Buffer placeholder entry of the layout.
++func validateBindGroupLayoutInlineBindings(desc *hal.BindGroupLayoutDescriptor) error {
++	if len(desc.InlineBindings) == 0 {
++		return nil
++	}
++	byBinding := make(map[uint32]*gputypes.BindGroupLayoutEntry, len(desc.Entries))
++	for i := range desc.Entries {
++		byBinding[desc.Entries[i].Binding] = &desc.Entries[i]
++	}
++	seen := make(map[uint32]bool, len(desc.InlineBindings))
++	for _, binding := range desc.InlineBindings {
++		if seen[binding] {
++			return fmt.Errorf("wgpu: bind group layout %q: duplicate inline binding %d", desc.Label, binding)
++		}
++		seen[binding] = true
++		entry, ok := byBinding[binding]
++		if !ok {
++			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d has no layout entry", desc.Label, binding)
++		}
++		if entry.Buffer == nil {
++			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must be a placeholder buffer entry", desc.Label, binding)
++		}
++		if entry.Visibility&gputypes.ShaderStageCompute == 0 {
++			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must be compute-visible", desc.Label, binding)
++		}
++		if entry.Buffer.HasDynamicOffset {
++			return fmt.Errorf("wgpu: bind group layout %q: inline binding %d must not have a dynamic offset", desc.Label, binding)
++		}
++	}
++	return nil
++}
++
+ // validateBindGroupAccelerationStructures checks acceleration structure
+ // entries against their layout entries, the device and its features.
+ //
+@@ -1632,6 +1708,20 @@ func makeLateSizedBufferGroups(
+ 	return groups
+ }
+ 
++// layoutUsesInlineBindings reports whether any bind group layout in layout
++// carries raw MSL inline placeholder bindings.
++func layoutUsesInlineBindings(layout *resource.PipelineLayout) bool {
++	if layout == nil {
++		return false
++	}
++	for _, bgl := range layout.BindGroupLayouts() {
++		if bgl != nil && len(bgl.InlineBindings()) > 0 {
++			return true
++		}
++	}
++	return false
++}
++
+ // rawMSLShaderBindingSizes maps the Metal reflection's bufferDataSize values
+ // of a raw MSL compute pipeline to (group, binding) pairs. Slot numbering lives
+ // in the Metal backend's mslmap stage layout, which the pipeline exposes by
+@@ -1646,7 +1736,7 @@ func rawMSLShaderBindingSizes(native hal.ComputePipelineNative, layouts []*resou
+ 			continue
+ 		}
+ 		for _, entry := range bgl.Entries() {
+-			if entry.Buffer == nil {
++			if entry.Buffer == nil || bgl.IsInlineBinding(entry.Binding) {
+ 				continue
+ 			}
+ 			if size, ok := native.BufferDataSize(uint32(groupIdx), entry.Binding); ok {
+@@ -1739,6 +1829,12 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
+ 	if err := d.validateComputeShader(halDesc, module); err != nil {
+ 		return nil, err
+ 	}
++	if layoutUsesInlineBindings(layout) && !module.IsRawMSL() {
++		return nil, &core.CreateComputePipelineError{
++			Kind:  core.CreateComputePipelineErrorInlineBindingsRequireRawMSL,
++			Label: halDesc.Label,
++		}
++	}
+ 
+ 	if !d.beginChildCreation() {
+ 		return nil, core.ErrReleased
+diff --git a/internal/device/native_msl_test.go b/internal/device/native_msl_test.go
+index 8cd50f8..3583f98 100644
+--- a/internal/device/native_msl_test.go
++++ b/internal/device/native_msl_test.go
+@@ -15,9 +15,53 @@ import (
+ 	"github.com/gogpu/naga/valid"
+ 	"github.com/gogpu/wgpu/internal/core"
+ 	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/queue"
+ 	"github.com/gogpu/wgpu/internal/resource"
+ )
+ 
++type inlineHALDevice struct {
++	testHALDevice
++	native      bool
++	groups      [][]gputypes.BindGroupEntry
++	layoutCount int
++}
++
++func (d *inlineHALDevice) SupportsNativeMSL() bool { return d.native }
++func (d *inlineHALDevice) CreateBindGroupLayout(*hal.BindGroupLayoutDescriptor) (hal.BindGroupLayout, error) {
++	d.layoutCount++
++	return &inlineHALResource{}, nil
++}
++func (d *inlineHALDevice) DestroyBindGroupLayout(hal.BindGroupLayout) {}
++func (d *inlineHALDevice) CreateBindGroup(desc *hal.BindGroupDescriptor) (hal.BindGroup, error) {
++	d.groups = append(d.groups, append([]gputypes.BindGroupEntry(nil), desc.Entries...))
++	return &inlineHALResource{}, nil
++}
++func (d *inlineHALDevice) DestroyBindGroup(hal.BindGroup) {}
++func (d *inlineHALDevice) CreateBuffer(*hal.BufferDescriptor) (hal.Buffer, error) {
++	return &inlineHALBuffer{}, nil
++}
++func (d *inlineHALDevice) DestroyBuffer(hal.Buffer) {}
++
++type inlineHALResource struct{}
++
++func (*inlineHALResource) Destroy() {}
++
++type inlineHALBuffer struct{}
++
++func (*inlineHALBuffer) Destroy()              {}
++func (*inlineHALBuffer) NativeHandle() uintptr { return 1 }
++
++func newTestDeviceOverHAL(halDev hal.Device) *Device {
++	adapter := &core.Adapter{DownlevelCapabilities: gputypes.DownlevelCapabilities{
++		Flags: gputypes.DownlevelFlagsComputeShaders,
++	}}
++	coreDevice := core.NewDevice(halDev, adapter, 0, gputypes.DefaultLimits(), "inline-bindings-test")
++	q := queue.New(&testHALQueue{}, nil)
++	d := New(coreDevice, q, nil)
++	q.SetDevice(d)
++	return d
++}
++
+ type nativeReflectionPipeline struct {
+ 	sizes map[[2]uint32]uint64
+ 	slots map[[2]uint32]uint32
+@@ -37,25 +81,36 @@ func (p *nativeReflectionPipeline) ThreadExecutionWidth() (uint32, bool)
+ func (p *nativeReflectionPipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 1024, true }
+ 
+ func TestRawMSLShaderBindingSizes(t *testing.T) {
++	if got := rawMSLShaderBindingSizes(nil, nil); got != nil {
++		t.Fatalf("nil native pipeline = %v, want nil", got)
++	}
++	group0 := newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++		{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}}, // inline placeholder
++		{Binding: 2, Visibility: gputypes.ShaderStageFragment, Buffer: &gputypes.BufferBindingLayout{}},
++		{Binding: 3, Visibility: gputypes.ShaderStageCompute, AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{}},
++		{Binding: 4, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++	})
++	group0.SetInlineBindings([]uint32{1})
+ 	layouts := []*resource.BindGroupLayout{
+-		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
+-			{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
+-			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
+-			{Binding: 2, Visibility: gputypes.ShaderStageFragment, Buffer: &gputypes.BufferBindingLayout{}},
+-			{Binding: 3, Visibility: gputypes.ShaderStageCompute, AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{}},
+-			{Binding: 4, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
+-		}),
++		group0,
+ 		newLateBindingLayout([]gputypes.BindGroupLayoutEntry{
+ 			{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
+ 		}),
+ 	}
++	// The HAL pipeline reports reflection by (group, binding); core does no
++	// Metal slot arithmetic of its own. Inline placeholder binding 1 is
++	// intentionally excluded so late-size validation never demands a buffer
++	// there.
+ 	native := &nativeReflectionPipeline{sizes: map[[2]uint32]uint64{
+ 		{0, 0}: 16, {0, 1}: 32, {0, 4}: 64, {1, 0}: 128,
+ 	}}
+ 	sizes := rawMSLShaderBindingSizes(native, layouts)
+ 	want := map[ir.ResourceBinding]uint64{
+ 		{Group: 0, Binding: 0}: 16,
+-		{Group: 0, Binding: 1}: 32,
++		// group 0 binding 1 is inline-marked and skipped.
++		// group 0 binding 2 is fragment-only; binding 3 is an acceleration
++		// structure and does not carry a buffer size.
+ 		{Group: 0, Binding: 4}: 64,
+ 		{Group: 1, Binding: 0}: 128,
+ 	}
+@@ -67,6 +122,211 @@ func TestRawMSLShaderBindingSizes(t *testing.T) {
+ 			t.Errorf("%v = %d, want %d", rb, got, w)
+ 		}
+ 	}
++	if _, ok := sizes[ir.ResourceBinding{Group: 0, Binding: 1}]; ok {
++		t.Error("inline placeholder binding must not have a late shader size")
++	}
++}
++
++func TestBindGroupLayoutInlineBindingsOmitsPlaceholder(t *testing.T) {
++	halDev := &inlineHALDevice{native: true}
++	d := newTestDeviceOverHAL(halDev)
++	entries := []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform}},
++		{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform}},
++		{Binding: 2, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeStorage}},
++	}
++	layout, err := d.CreateBindGroupLayout(&hal.BindGroupLayoutDescriptor{
++		Label:          "inline-layout",
++		Entries:        entries,
++		InlineBindings: []uint32{1},
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroupLayout: %v", err)
++	}
++	if !layout.IsInlineBinding(1) || layout.IsInlineBinding(0) {
++		t.Fatalf("inline marker not stored: %v", layout.InlineBindings())
++	}
++	markerLayout, err := d.CreateBindGroupLayout(&hal.BindGroupLayoutDescriptor{
++		Label: "same-inline", Entries: entries, InlineBindings: []uint32{1},
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroupLayout same: %v", err)
++	}
++	if !layout.IsCompatibleWith(markerLayout) {
++		t.Error("identical layouts with matching inline markers should be compatible")
++	}
++	plainLayout, err := d.CreateBindGroupLayout(&hal.BindGroupLayoutDescriptor{
++		Label: "plain", Entries: entries,
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroupLayout plain: %v", err)
++	}
++	if layout.IsCompatibleWith(plainLayout) {
++		t.Error("layouts with different inline markers must be incompatible")
++	}
++
++	buf0, err := d.CreateBuffer(&hal.BufferDescriptor{Label: "b0", Size: 64, Usage: gputypes.BufferUsageUniform})
++	if err != nil {
++		t.Fatalf("CreateBuffer b0: %v", err)
++	}
++	buf2, err := d.CreateBuffer(&hal.BufferDescriptor{Label: "b2", Size: 64, Usage: gputypes.BufferUsageStorage})
++	if err != nil {
++		t.Fatalf("CreateBuffer b2: %v", err)
++	}
++	// Bind group omits inline placeholder binding 1 entirely.
++	bg, err := d.CreateBindGroup(&BindGroupDescriptor{
++		Label:  "inline-bg",
++		Layout: layout,
++		Entries: []BindGroupEntry{
++			{Binding: 0, Buffer: buf0, Size: 64},
++			{Binding: 2, Buffer: buf2, Size: 64},
++		},
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroup without inline entry: %v", err)
++	}
++	if len(halDev.groups) != 1 {
++		t.Fatalf("HAL CreateBindGroup calls = %d, want 1", len(halDev.groups))
++	}
++	if len(halDev.groups[0]) != 2 || halDev.groups[0][0].Binding != 0 || halDev.groups[0][1].Binding != 2 {
++		t.Fatalf("HAL entries = %+v, want bindings 0 and 2 only", halDev.groups[0])
++	}
++	infos := bg.LateBufferBindingInfos()
++	if len(infos) != 3 {
++		t.Fatalf("late infos = %+v, want 3 layout-position entries including placeholder", infos)
++	}
++	if infos[1].BindingIndex != 1 || infos[1].Size != 0 {
++		t.Errorf("inline placeholder late info = %+v, want binding 1 size 0", infos[1])
++	}
++
++	// A provided placeholder entry is ignored too, never bound on Metal.
++	_, err = d.CreateBindGroup(&BindGroupDescriptor{
++		Label:  "inline-bg-with-dummy",
++		Layout: layout,
++		Entries: []BindGroupEntry{
++			{Binding: 0, Buffer: buf0, Size: 64},
++			{Binding: 1, Buffer: buf0, Size: 4},
++			{Binding: 2, Buffer: buf2, Size: 64},
++		},
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroup with inline entry: %v", err)
++	}
++	if len(halDev.groups[1]) != 2 || halDev.groups[1][1].Binding != 2 {
++		t.Errorf("HAL entries with dummy = %+v, want placeholder omitted", halDev.groups[1])
++	}
++}
++
++func TestBindGroupLayoutInlineBindingsValidation(t *testing.T) {
++	halDev := &inlineHALDevice{native: true}
++	d := newTestDeviceOverHAL(halDev)
++	tests := []struct {
++		name string
++		desc *hal.BindGroupLayoutDescriptor
++	}{
++		{"missing entry", &hal.BindGroupLayoutDescriptor{
++			Label: "missing", Entries: []gputypes.BindGroupLayoutEntry{},
++			InlineBindings: []uint32{1},
++		}},
++		{"non-buffer", &hal.BindGroupLayoutDescriptor{
++			Label: "non-buffer",
++			Entries: []gputypes.BindGroupLayoutEntry{{
++				Binding: 1, Visibility: gputypes.ShaderStageCompute,
++				Sampler: &gputypes.SamplerBindingLayout{Type: gputypes.SamplerBindingTypeFiltering},
++			}},
++			InlineBindings: []uint32{1},
++		}},
++		{"fragment only", &hal.BindGroupLayoutDescriptor{
++			Label: "fragment",
++			Entries: []gputypes.BindGroupLayoutEntry{{
++				Binding: 1, Visibility: gputypes.ShaderStageFragment,
++				Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++			}},
++			InlineBindings: []uint32{1},
++		}},
++		{"dynamic offset", &hal.BindGroupLayoutDescriptor{
++			Label: "dynamic",
++			Entries: []gputypes.BindGroupLayoutEntry{{
++				Binding: 1, Visibility: gputypes.ShaderStageCompute,
++				Buffer: &gputypes.BufferBindingLayout{
++					Type:             gputypes.BufferBindingTypeUniform,
++					HasDynamicOffset: true,
++				},
++			}},
++			InlineBindings: []uint32{1},
++		}},
++		{"duplicate marker", &hal.BindGroupLayoutDescriptor{
++			Label: "duplicate",
++			Entries: []gputypes.BindGroupLayoutEntry{{
++				Binding: 1, Visibility: gputypes.ShaderStageCompute,
++				Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++			}},
++			InlineBindings: []uint32{1, 1},
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if _, err := d.CreateBindGroupLayout(tt.desc); err == nil {
++				t.Fatal("expected inline binding validation error")
++			}
++		})
++	}
++
++	// Non-native devices refuse inline layouts explicitly.
++	plain := newTestDevice(nil)
++	_, err := plain.CreateBindGroupLayout(&hal.BindGroupLayoutDescriptor{
++		Label: "plain-device",
++		Entries: []gputypes.BindGroupLayoutEntry{{
++			Binding: 1, Visibility: gputypes.ShaderStageCompute,
++			Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++		}},
++		InlineBindings: []uint32{1},
++	})
++	if err == nil || !strings.Contains(err.Error(), "native MSL") {
++		t.Fatalf("non-native InlineBindings error = %v, want native MSL mention", err)
++	}
++}
++
++func TestCreateComputePipelineInlineBindingsRequireRawMSL(t *testing.T) {
++	halDev := &inlineHALDevice{native: true}
++	d := newTestDeviceOverHAL(halDev)
++	bgl, err := d.CreateBindGroupLayout(&hal.BindGroupLayoutDescriptor{
++		Label: "inline-layout",
++		Entries: []gputypes.BindGroupLayoutEntry{{
++			Binding: 1, Visibility: gputypes.ShaderStageCompute,
++			Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++		}},
++		InlineBindings: []uint32{1},
++	})
++	if err != nil {
++		t.Fatalf("CreateBindGroupLayout: %v", err)
++	}
++	layout := resource.NewPipelineLayout(nil, nil, 1, []*resource.BindGroupLayout{bgl}, nil)
++	halModule := &inlineHALResource{}
++	module := resource.NewShaderModule(halModule, d, nil, valid.ModuleInfo{})
++	_, err = d.CreateComputePipeline(&hal.ComputePipelineDescriptor{
++		Label:   "nonraw-inline",
++		Compute: hal.ComputeState{Module: halModule, EntryPoint: "main"},
++	}, module, layout)
++	var cpErr *core.CreateComputePipelineError
++	if !errors.As(err, &cpErr) || cpErr.Kind != core.CreateComputePipelineErrorInlineBindingsRequireRawMSL {
++		t.Fatalf("got %v, want InlineBindingsRequireRawMSL", err)
++	}
++}
++
++func TestLayoutUsesInlineBindings(t *testing.T) {
++	plain := resource.NewBindGroupLayout(nil, nil, nil)
++	inline := resource.NewBindGroupLayout(nil, nil, nil)
++	inline.SetInlineBindings([]uint32{2})
++	if layoutUsesInlineBindings(nil) {
++		t.Error("nil layout should not use inline bindings")
++	}
++	if layoutUsesInlineBindings(resource.NewPipelineLayout(nil, nil, 1, []*resource.BindGroupLayout{plain}, nil)) {
++		t.Error("plain layout should not use inline bindings")
++	}
++	if !layoutUsesInlineBindings(resource.NewPipelineLayout(nil, nil, 1, []*resource.BindGroupLayout{inline}, nil)) {
++		t.Error("inline layout should report inline bindings")
++	}
+ }
+ 
+ func TestCreateShaderModuleRawMSLRequiresNativeBackend(t *testing.T) {
+diff --git a/internal/hal/descriptor.go b/internal/hal/descriptor.go
+index b326260..685c287 100644
+--- a/internal/hal/descriptor.go
++++ b/internal/hal/descriptor.go
+@@ -326,6 +326,11 @@ type BindGroupLayoutDescriptor struct {
+ 
+ 	// Entries define the bindings in this layout.
+ 	Entries []gputypes.BindGroupLayoutEntry
++
++	// InlineBindings lists binding numbers whose placeholder buffer entries are
++	// supplied by ComputePassEncoder.SetBytes on a Metal raw MSL pipeline.
++	// Bind groups omit these bindings and late-size validation skips them.
++	InlineBindings []uint32
+ }
+ 
+ // BindGroupDescriptor describes a bind group.
+diff --git a/internal/resource/bind_native.go b/internal/resource/bind_native.go
+index 766d1dc..eac033d 100644
+--- a/internal/resource/bind_native.go
++++ b/internal/resource/bind_native.go
+@@ -4,6 +4,7 @@ package resource
+ 
+ import (
+ 	"runtime"
++	"slices"
+ 	"sync/atomic"
+ 
+ 	"github.com/gogpu/gputypes"
+@@ -26,6 +27,9 @@ type BindGroupLayout struct {
+ 	// This matches Rust wgpu-core's pattern where binder.check_compatibility()
+ 	// compares layouts by their entries, not by pointer identity.
+ 	entries []gputypes.BindGroupLayoutEntry
++	// inlineBindings lists placeholder binding numbers supplied by inline
++	// SetBytes on raw MSL compute pipelines; sorted ascending.
++	inlineBindings []uint32
+ }
+ 
+ // SetChildHandle stores the registry handle the device registered the layout
+@@ -104,6 +108,60 @@ func (l *BindGroupLayout) Entries() []gputypes.BindGroupLayoutEntry {
+ 	return l.entries
+ }
+ 
++// SetInlineBindings records the placeholder binding numbers supplied by raw
++// MSL SetBytes. Duplicates are dropped and the list is sorted.
++func (l *BindGroupLayout) SetInlineBindings(bindings []uint32) {
++	if l == nil || len(bindings) == 0 {
++		if l != nil {
++			l.inlineBindings = nil
++		}
++		return
++	}
++	cloned := append([]uint32(nil), bindings...)
++	slices.Sort(cloned)
++	out := cloned[:0]
++	for _, b := range cloned {
++		if len(out) == 0 || out[len(out)-1] != b {
++			out = append(out, b)
++		}
++	}
++	l.inlineBindings = out
++}
++
++// InlineBindings returns the placeholder inline binding numbers, sorted.
++func (l *BindGroupLayout) InlineBindings() []uint32 {
++	if l == nil {
++		return nil
++	}
++	return l.inlineBindings
++}
++
++// IsInlineBinding reports whether binding is a raw MSL inline placeholder.
++func (l *BindGroupLayout) IsInlineBinding(binding uint32) bool {
++	if l == nil {
++		return false
++	}
++	for _, b := range l.inlineBindings {
++		if b == binding {
++			return true
++		}
++	}
++	return false
++}
++
++// inlineBindingsEqual compares two sorted inline binding lists.
++func inlineBindingsEqual(a, b []uint32) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
+ // IsReleased reports whether Release has run on the layout.
+ func (l *BindGroupLayout) IsReleased() bool {
+ 	return l != nil && l.released != nil && l.released.Load()
+@@ -117,7 +175,7 @@ func (l *BindGroupLayout) IsCompatibleWith(other *BindGroupLayout) bool {
+ 	if l == other {
+ 		return true // pointer equality fast path
+ 	}
+-	if len(l.entries) != len(other.entries) {
++	if len(l.entries) != len(other.entries) || !inlineBindingsEqual(l.inlineBindings, other.inlineBindings) {
+ 		return false
+ 	}
+ 	for i := range l.entries {
+diff --git a/tools/apigolden/testdata/api_rust.txt b/tools/apigolden/testdata/api_rust.txt
+index 625b6e1..5e1bbdb 100644
+--- a/tools/apigolden/testdata/api_rust.txt
++++ b/tools/apigolden/testdata/api_rust.txt
+@@ -92,6 +92,7 @@ method (*BindGroupLayout) Release()
+ type BindGroupLayoutDescriptor struct {
+     Label string
+     Entries []github.com/gogpu/gputypes.BindGroupLayoutEntry
++    InlineBindings []uint32
+ }
+ 
+ type Blas struct {
+diff --git a/tools/apigolden/testdata/api_wasm.txt b/tools/apigolden/testdata/api_wasm.txt
+index 93dc05a..07485cb 100644
+--- a/tools/apigolden/testdata/api_wasm.txt
++++ b/tools/apigolden/testdata/api_wasm.txt
+@@ -92,6 +92,7 @@ method (*BindGroupLayout) Release()
+ type BindGroupLayoutDescriptor struct {
+     Label string
+     Entries []github.com/gogpu/gputypes.BindGroupLayoutEntry
++    InlineBindings []uint32
+ }
+ 
+ type Blas struct {
+diff --git a/tools/apigolden/testdata/api_windows.txt b/tools/apigolden/testdata/api_windows.txt
+index ff1c886..649591a 100644
+--- a/tools/apigolden/testdata/api_windows.txt
++++ b/tools/apigolden/testdata/api_windows.txt
+@@ -92,6 +92,7 @@ method (*BindGroupLayout) Release()
+ type BindGroupLayoutDescriptor struct {
+     Label string
+     Entries []github.com/gogpu/gputypes.BindGroupLayoutEntry
++    InlineBindings []uint32
+ }
+ 
+ type Blas struct {

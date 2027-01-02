@@ -1,0 +1,1575 @@
+From f624980d7eb8e34a4a0d47fb470eaf0dfa7ac3ae Mon Sep 17 00:00:00 2001
+From: Taahir Ahmed <ahmed.taahir@gmail.com>
+Date: Mon, 28 Dec 2026 22:32:18 -0800
+Subject: [PATCH] feat(metal): ray queries through the public API
+
+An adapter with FeatureRayQuery now reports the acceleration structure
+limits, and acceleration structures can be bound in the compute, vertex
+and fragment stages.
+
+Metal does not track the BLASes that a trace reaches through a TLAS, so
+builds and tracing passes are ordered with a fence, and the BLASes each
+command buffer reaches are made resident and kept alive until the
+submission completes.
+
+Fix the size of BLASes with indexed triangles: the size query left out
+the triangle count when it had no index buffer, so they were created too
+small. BLAS builds now also pass the vertex format, both geometry flags
+and a row-major transform layout.
+
+TestRayQuery_ConfirmTriangles and TestRayQuery_GenerateAABB need a naga
+release with intersection_query support (after v0.22.12); they fail on
+Metal with the naga version in go.mod.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ AGENTS.md                              |  17 +-
+ README.md                              |   4 +-
+ ROADMAP.md                             |   2 +-
+ docs/ARCHITECTURE.md                   |   2 +-
+ docs/RAY-TRACING.md                    |  57 +--
+ examples/ray-scene/README.md           |   4 +-
+ examples/ray-scene/main.go             |   4 +-
+ examples/ray-traced-triangle/README.md |   4 +-
+ examples/ray-traced-triangle/main.go   |   4 +-
+ internal/core/ray_tracing_submit.go    |  76 +++-
+ internal/encoder/encoder_native.go     |   6 +
+ internal/hal/metal/api.go              |  26 +-
+ internal/hal/metal/device.go           |  45 ++-
+ internal/hal/metal/encoder.go          |  39 +-
+ internal/hal/metal/raytracing.go       | 190 ++++++++--
+ internal/hal/metal/resource.go         |   9 +-
+ internal/hal/raytracing.go             |  14 +
+ internal/queue/queue_native.go         |  42 ++-
+ raytracing_trace_test.go               | 481 +++++++++++++++++++++++++
+ 19 files changed, 918 insertions(+), 108 deletions(-)
+ create mode 100644 raytracing_trace_test.go
+
+diff --git a/AGENTS.md b/AGENTS.md
+index eab9505..38bd7fd 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -65,15 +65,14 @@ wgpu (public API — Device, Queue, Buffer, Texture, Pipeline...)
+ | `wgpu/internal/hal/software` | CPU software renderer |
+ | `wgpu/internal/raytracing` | RT build orchestration, compaction, validation (ADR-062) |
+ 
+-### Ray Tracing (experimental, HAL only)
+-
+-Not usable through the public API yet: the root package has no `Blas`, `Tlas` or acceleration structure binding.
+-The HAL has acceleration structure code for Vulkan, DX12, Metal and software. On Vulkan it has run on real hardware:
+-a HAL-level ray-query smoke test passed on an Intel Arc GPU under the Khronos validation layer — the first adapter
+-in our loop that advertises `FeatureRayQuery`. The DX12 and Metal paths have not been exercised on hardware yet, and
+-the software backend does not advertise the feature: its SPIR-V interpreter does not execute ray queries. Do not
+-suggest ray queries to users yet. The plan (public API following Rust wgpu's `EXPERIMENTAL_RAY_QUERY`, Vulkan first)
+-is in #369 and `docs/RAY-TRACING.md`.
++### Ray Tracing (experimental)
++
++Inline ray queries are in the public API behind `FeatureRayQuery` (`Blas`, `Tlas`,
++`CommandEncoder.BuildAccelerationStructures`, `BindGroupEntry.AccelerationStructure`), following Rust wgpu's
++`EXPERIMENTAL_RAY_QUERY` (#369). Vulkan and Metal advertise the feature on devices that support it, and both have run
++on hardware. The DX12 path has not, and does not advertise it; neither does the software backend, whose SPIR-V
++interpreter does not execute ray queries. Not in the W3C WebGPU spec: tell users it is experimental. Status and
++limits: `docs/RAY-TRACING.md`. Examples: `examples/ray-traced-triangle`, `examples/ray-scene`.
+ 
+ Example: `cmd/raytracing-headless/` builds a BLAS through the software HAL and traces rays in Go on the CPU. It
+ drives the HAL directly, so it is a `cmd/` tool rather than an `examples/` program (examples construct through the
+diff --git a/README.md b/README.md
+index 757275a..e4d8431 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@
+ | **Shaders** | WGSL via gogpu/naga compiler (SPIR-V, HLSL, MSL, GLSL, DXIL); SPIR-V shader modules on Vulkan, Metal, DirectX 12, OpenGL ES and Software |
+ | **Compute** | Compute shaders and GPU→CPU readback on every native backend (software: see its known gaps below) |
+ | **Present** | Damage-aware presentation — compositor dirty rects |
+-| **Ray Tracing** | Not usable yet: HAL code only, no public API, not run on a GPU. Public inline ray queries are planned, Vulkan first ([status](docs/RAY-TRACING.md), [#369](https://github.com/gogpu/wgpu/issues/369)) |
++| **Ray Tracing** | Experimental inline ray queries behind `FeatureRayQuery`, on Vulkan and Metal ([status](docs/RAY-TRACING.md), [#369](https://github.com/gogpu/wgpu/issues/369)) |
+ | **Debug** | Leak detection, error scopes on every build, validation layers, DRED diagnostics (DX12), structured logging (`log/slog`) |
+ | **Build** | Zero CGO, simple `go build` |
+ 
+@@ -451,7 +451,7 @@ recipe and the explicit non-WebGPU support contract.
+ 
+ - **[Compute Shaders Guide](docs/COMPUTE-SHADERS.md)** — Getting started with compute
+ - **[Compute Backend Differences](docs/COMPUTE-BACKENDS.md)** — Per-backend capabilities
+-- **[Ray Tracing](docs/RAY-TRACING.md)** — Current status (HAL only) and the plan for public inline ray queries
++- **[Ray Tracing](docs/RAY-TRACING.md)** — Experimental inline ray queries: API, backends and limits
+ - **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** — System architecture
+ - **[ROADMAP.md](ROADMAP.md)** — Development milestones
+ - **[CHANGELOG.md](CHANGELOG.md)** — Release notes
+diff --git a/ROADMAP.md b/ROADMAP.md
+index b948d20..54384f3 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -298,7 +298,7 @@ Target: stable, documented, conformant WebGPU implementation in Pure Go.
+ - [ ] **Embedded Linux** — headless compute (Mesa surfaceless, Raspberry Pi)
+ 
+ **Advanced GPU Features:**
+-- [ ] Inline ray queries in the public API (Rust `EXPERIMENTAL_RAY_QUERY` shape), Vulkan first, then the other backends verified on hardware (#369; HAL code since v0.32.0)
++- [ ] Inline ray queries in the public API (Rust `EXPERIMENTAL_RAY_QUERY` shape): Vulkan and Metal run on hardware, DX12 remains (#369; HAL code since v0.32.0)
+ - [ ] Ray tracing pipelines (VK_KHR_ray_tracing_pipeline) — future, after ray query stabilization
+ - [ ] Bindless resources (descriptor indexing)
+ - [ ] Mesh shaders (VK_EXT_mesh_shader)
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 2d7e871..1192cd4 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -260,7 +260,7 @@ Ray tracing build orchestration, compaction state machine, and validation — is
+ - `errors.go` — typed ValidationError with operation constants
+ - `context.go` — DeviceContext callback interface (core.Device implements without import cycle)
+ 
+-HAL RT interface in `internal/hal/raytracing.go`: AccelerationStructure, 12 descriptor types, TlasInstance. Vulkan (VK_KHR), DX12 (DXR) and Metal have code for it, but no GPU adapter advertises `FeatureRayQuery` and none of it has run on a GPU. Software builds a CPU BVH; its SPIR-V interpreter does not execute ray queries. GLES and Noop return an error. Nothing in `internal/core/` or the root package uses this yet: the public API is planned (#369). Status: [RAY-TRACING.md](RAY-TRACING.md).
++HAL RT interface in `internal/hal/raytracing.go`: AccelerationStructure, 12 descriptor types, TlasInstance. Vulkan (VK_KHR) and Metal advertise `FeatureRayQuery` on devices that support it; DX12 (DXR) has code but does not advertise it and has not run on a GPU. Software builds a CPU BVH; its SPIR-V interpreter does not execute ray queries. GLES and Noop return an error. The public API (`Blas`, `Tlas`) goes through `internal/core/`, which validates builds and uses at submit and gives a queue that implements `AccelerationStructureDependencySetter` (Metal) the BLASes each command buffer reaches. Status: [RAY-TRACING.md](RAY-TRACING.md).
+ 
+ Example: `cmd/raytracing-headless/` (software HAL build, rays traced on the CPU; it drives the HAL directly, so it
+ is a `cmd/` tool rather than an `examples/` program).
+diff --git a/docs/RAY-TRACING.md b/docs/RAY-TRACING.md
+index 6368ee7..1661770 100644
+--- a/docs/RAY-TRACING.md
++++ b/docs/RAY-TRACING.md
+@@ -1,33 +1,45 @@
+-# Ray Tracing (Experimental, HAL only)
++# Ray Tracing (Experimental)
+ 
+-> **Status:** experimental, not in the W3C WebGPU spec. Not usable through the public `wgpu` API yet.
+-> **Plan:** public API following Rust wgpu's `EXPERIMENTAL_RAY_QUERY`, starting with Vulkan
+-> ([#369](https://github.com/gogpu/wgpu/issues/369)).
++> **Status:** experimental, not in the W3C WebGPU spec. The API may change.
++> Inline ray queries only, following Rust wgpu's `EXPERIMENTAL_RAY_QUERY`
++> ([#369](https://github.com/gogpu/wgpu/issues/369)). Works on Vulkan and Metal.
+ 
+-## What exists today
++## Using it
+ 
+-The HAL (`internal/hal/raytracing.go`) has acceleration structure resources and build commands, and each backend has code for
+-them. Nothing above the HAL uses it yet: the root `wgpu` package has no `Blas`, `Tlas` or acceleration structure
+-binding, so ray tracing is reachable only by driving `hal` directly, as `cmd/raytracing-headless/` does.
++Request `FeatureRayQuery` from an adapter that offers it. Then:
++
++- `Device.CreateBlas` and `Device.CreateTlas` create acceleration structures, and
++  `CommandEncoder.BuildAccelerationStructures` builds them.
++- `BindGroupEntry.AccelerationStructure` binds a `Tlas`.
++- The shader starts with `enable wgpu_ray_query;` and uses `ray_query` and the `rayQuery*` functions.
++
++The Go and WGSL code is the same on every backend. See `examples/ray-traced-triangle` and `examples/ray-scene`.
++
++## Backends
+ 
+ | Backend | HAL code | Advertises `FeatureRayQuery` | Has run |
+ |---------|----------|------------------------------|---------|
+-| Vulkan | VK_KHR_acceleration_structure + VK_KHR_ray_query calls | Yes when the adapter supports both: the extensions and device feature are enabled at device creation | Yes: HAL smoke test on an Intel Arc GPU under the Khronos validation layer |
++| Vulkan | VK_KHR_acceleration_structure + VK_KHR_ray_query | When the adapter supports both | Yes: HAL smoke test on an Intel Arc GPU, examples on an RTX 5080, under the Khronos validation layer |
++| Metal | MTLAccelerationStructure + `intersection_query` (macOS 15+, iOS 18+) | When the device supports ray tracing in compute and render stages | Yes: examples and API tests on an Apple M5 Pro, under Metal API and shader validation |
+ | DX12 | DXR Tier 1.1 (ID3D12Device5 / ID3D12GraphicsCommandList4) | No | No |
+-| Metal | MTLAccelerationStructure (macOS 15+, iOS 18+) | No | No |
+-| Software | CPU BVH build and ray-triangle intersection | No: see below | BVH build and intersection: unit tests |
++| Software | CPU BVH build and ray-triangle intersection | No: its SPIR-V interpreter does not execute ray queries | BVH build and intersection: unit tests |
+ | GLES, Noop | none (returns an error) | No | — |
+ 
+-- On Vulkan the HAL enables the ray tracing extensions and the `FeatureRayQuery` device feature when the adapter
+-  supports them, and the code has run on hardware: a HAL-level smoke test passed on an Intel Arc GPU under the
+-  Khronos validation layer. On DX12 and Metal no adapter advertises `FeatureRayQuery` in our loop yet, and neither
+-  path has run on hardware. Work on #369 found that the Vulkan path also needed missing function loading and a
+-  struct layout fix before it could run; both landed with the HAL-side Vulkan ray query work.
+-- The software backend builds BVHs on the CPU, but its SPIR-V interpreter does not execute ray query
+-  instructions, so it does not advertise `FeatureRayQuery`: a shader that uses `ray_query` cannot run there.
+-- `internal/raytracing/` holds build ordering, compaction and validation logic for the planned public API.
++The Rust FFI and browser backends return `ErrUnsupported` for the acceleration structure calls.
++
++### Metal
++
++- Metal does not track the BLASes that a trace reaches through a TLAS. The HAL orders builds and tracing passes with
++  one fence per device, so passes that trace do not overlap each other, and it makes the BLASes resident for each
++  submission.
++- Loops over candidates (`rayQueryConfirmIntersection`, `rayQueryGenerateIntersection`), which non-opaque triangles
++  and AABB geometry need, require a naga release after v0.22.12.
++- The ray flags that cull front or back faces, or skip triangles or AABBs, have no effect, as in Rust naga.
++
++## Tests
+ 
+-## Verification tool
++`go test . -run TestRayQuery_` traces rays through the public API and skips when no adapter offers
++`FeatureRayQuery`.
+ 
+ `cmd/raytracing-headless/` creates a software HAL device, builds a BLAS from one triangle, and traces rays
+ against the resulting BVH in Go on the CPU to render a PNG. It shows the HAL build path. It does not run a shader
+@@ -35,7 +47,6 @@ ray query.
+ 
+ ## Limitations
+ 
+-- No public API yet; the HAL types may change before they are exposed.
+-- Inline ray queries only are planned; ray tracing pipelines are not.
+-- Not in the W3C WebGPU spec.
++- Ray tracing pipelines are not planned yet.
++- `internal/raytracing/` holds build ordering, compaction and validation logic; compaction is not in the public API.
+ - The software BVH uses a simple midpoint split (not SAH): meant for tests, not performance.
+diff --git a/examples/ray-scene/README.md b/examples/ray-scene/README.md
+index deca202..3d72930 100644
+--- a/examples/ray-scene/README.md
++++ b/examples/ray-scene/README.md
+@@ -26,10 +26,12 @@ Differences from the Rust example:
+   `go test ./examples/ray-scene`.
+ 
+ **Status:** `screenshot.png` is a Vulkan render (RTX 5080), with the
+-validation layers clean. It needs an adapter with `FeatureRayQuery`; the Rust FFI and browser backends return `ErrUnsupported`.
++validation layers clean; Metal (Apple M5 Pro) matches it within the threshold.
++It needs an adapter with `FeatureRayQuery`; the Rust FFI and browser backends return `ErrUnsupported`.
+ 
+ ```bash
+ GOGPU_GRAPHICS_API=vulkan go run ./examples/ray-scene -o out.png
++# On macOS, use GOGPU_GRAPHICS_API=metal.
+ # GOGPU_DEBUG=1 enables validation layers and fails on validation errors.
+ ```
+ 
+diff --git a/examples/ray-scene/main.go b/examples/ray-scene/main.go
+index c8783b5..22fb59d 100644
+--- a/examples/ray-scene/main.go
++++ b/examples/ray-scene/main.go
+@@ -12,10 +12,10 @@
+ // mode), writes a PNG, and compares it against screenshot.png. Since there is
+ // no window, the Rust resize handler is not ported.
+ //
+-// It needs an adapter with FeatureRayQuery (Vulkan only for now; see
++// It needs an adapter with FeatureRayQuery (Vulkan or Metal; see
+ // docs/RAY-TRACING.md).
+ //
+-// Usage:
++// Usage (GOGPU_GRAPHICS_API=metal on macOS):
+ //
+ //	GOGPU_GRAPHICS_API=vulkan go run ./examples/ray-scene [-o out.png]
+ package main
+diff --git a/examples/ray-traced-triangle/README.md b/examples/ray-traced-triangle/README.md
+index 40c2a3e..6c49143 100644
+--- a/examples/ray-traced-triangle/README.md
++++ b/examples/ray-traced-triangle/README.md
+@@ -11,13 +11,15 @@ The Rust example opens a window. This port renders one frame headlessly at
+ compares it to `screenshot.png`, the Rust reference image, using a mean
+ difference threshold of 0.02.
+ 
+-**Status:** matches `screenshot.png` exactly on Vulkan (RTX 5080). It needs an
++**Status:** matches `screenshot.png` exactly on Vulkan (RTX 5080), and within the
++threshold on Metal (Apple M5 Pro). It needs an
+ adapter with `FeatureRayQuery`; the Rust FFI and browser backends return
+ `ErrUnsupported`. With `GOGPU_DEBUG=1`, validation messages are printed and
+ fail the run; the run is validation clean.
+ 
+ ```bash
+ GOGPU_GRAPHICS_API=vulkan go run ./examples/ray-traced-triangle -o out.png
++# On macOS, use GOGPU_GRAPHICS_API=metal.
+ # GOGPU_DEBUG=1 enables validation layers and fails on validation errors;
+ # -threshold -1 skips the comparison.
+ ```
+diff --git a/examples/ray-traced-triangle/main.go b/examples/ray-traced-triangle/main.go
+index 1f01c51..489aa8e 100644
+--- a/examples/ray-traced-triangle/main.go
++++ b/examples/ray-traced-triangle/main.go
+@@ -11,10 +11,10 @@
+ // headlessly (like the Rust example's test mode) at 1024x768, writes a PNG,
+ // and compares it against the Rust reference screenshot.
+ //
+-// It needs an adapter with FeatureRayQuery (Vulkan only for now; see
++// It needs an adapter with FeatureRayQuery (Vulkan or Metal; see
+ // docs/RAY-TRACING.md).
+ //
+-// Usage:
++// Usage (GOGPU_GRAPHICS_API=metal on macOS):
+ //
+ //	GOGPU_GRAPHICS_API=vulkan go run ./examples/ray-traced-triangle [-o out.png]
+ package main
+diff --git a/internal/core/ray_tracing_submit.go b/internal/core/ray_tracing_submit.go
+index 28abca6..49d286e 100644
+--- a/internal/core/ray_tracing_submit.go
++++ b/internal/core/ray_tracing_submit.go
+@@ -156,9 +156,16 @@ func (d *Device) destroyHALBuffers(buffers []hal.Buffer) {
+ // TLAS use requires the TLAS to be built and every BLAS it depends on to be
+ // built no later than it.
+ //
++// The result holds, for each command buffer, the distinct BLASes that the
++// TLASes it builds or uses reference at that point of the submission; it is nil
++// if there are none. Each one carries a reference that the caller must drop
++// once the GPU has executed the command buffer: a later build in the same
++// submission may drop the TLAS's own.
++//
+ // Matches Rust wgpu-core command/ray_tracing.rs
+-// validate_acceleration_structure_actions.
+-func (d *Device) ValidateAccelerationStructureActions(commandBuffers []*CoreCommandBuffer) error {
++// validate_acceleration_structure_actions and
++// set_acceleration_structure_dependencies.
++func (d *Device) ValidateAccelerationStructureActions(commandBuffers []*CoreCommandBuffer) (dependencies [][]*Blas, err error) {
+ 	hasActions := false
+ 	for _, cb := range commandBuffers {
+ 		if cb != nil && cb.mutable != nil && len(cb.mutable.asActions) > 0 {
+@@ -167,10 +174,10 @@ func (d *Device) ValidateAccelerationStructureActions(commandBuffers []*CoreComm
+ 		}
+ 	}
+ 	if !hasActions {
+-		return nil
++		return nil, nil
+ 	}
+ 	if d.rayTracing == nil || d.snatchLock == nil {
+-		return ErrDeviceDestroyed
++		return nil, ErrDeviceDestroyed
+ 	}
+ 
+ 	d.rayTracing.mu.Lock()
+@@ -189,23 +196,60 @@ func (d *Device) ValidateAccelerationStructureActions(commandBuffers []*CoreComm
+ 	guard := d.snatchLock.Read()
+ 	defer guard.Release()
+ 
+-	for _, cb := range commandBuffers {
++	all := make([][]*Blas, len(commandBuffers))
++	for i, cb := range commandBuffers {
+ 		if cb == nil || cb.mutable == nil {
+ 			continue
+ 		}
++		seen := make(map[*Blas]struct{})
++		addDependencies := func(blases []*Blas) {
++			for _, blas := range blases {
++				if _, ok := seen[blas]; ok {
++					continue
++				}
++				seen[blas] = struct{}{}
++				blas.Ref.Clone()
++				all[i] = append(all[i], blas)
++			}
++		}
+ 		for _, action := range cb.mutable.asActions {
+ 			var err error
+ 			if action.build != nil {
+ 				replaced, err = d.applyBuild(action.build, replaced)
++				if err == nil {
++					for _, built := range action.build.tlases {
++						addDependencies(built.dependencies)
++					}
++				}
+ 			} else {
+-				err = validateTlasUse(action.useTlas, guard)
++				var used []*Blas
++				used, err = validateTlasUse(action.useTlas, guard)
++				addDependencies(used)
+ 			}
+ 			if err != nil {
+-				return err
++				// Dropped with the replaced ones, after the guard's release.
++				for _, blases := range all {
++					replaced = append(replaced, blases...)
++				}
++				return nil, err
+ 			}
+ 		}
+ 	}
+-	return nil
++	return all, nil
++}
++
++// RawBlases returns the HAL acceleration structures of blases, without the
++// destroyed ones.
++func (d *Device) RawBlases(blases []*Blas) []hal.AccelerationStructure {
++	guard := d.snatchLock.Read()
++	defer guard.Release()
++	raws := make([]hal.AccelerationStructure, 0, len(blases))
++	for _, blas := range blases {
++		if raw := blas.Raw(guard); raw != nil {
++			raws = append(raws, raw)
++		}
++	}
++	return raws
+ }
+ 
+ // applyBuild assigns the next build index to everything a build command
+@@ -250,10 +294,10 @@ func (d *Device) applyBuild(build *asBuild, replaced []*Blas) ([]*Blas, error) {
+ }
+ 
+ // validateTlasUse checks that a TLAS bound for shader use is built and not
+-// older than the BLASes it references.
+-func validateTlasUse(tlas *Tlas, guard SnatchGuard) error {
++// older than the BLASes it references, and returns those BLASes.
++func validateTlasUse(tlas *Tlas, guard SnatchGuard) ([]*Blas, error) {
+ 	if tlas.Raw(guard) == nil {
+-		return &ValidateAsActionsError{
++		return nil, &ValidateAsActionsError{
+ 			Kind:    ValidateAsActionsErrorDestroyedResource,
+ 			Message: fmt.Sprintf("TLAS %q is destroyed", tlas.Label()),
+ 		}
+@@ -264,7 +308,7 @@ func validateTlasUse(tlas *Tlas, guard SnatchGuard) error {
+ 	tlas.mu.Unlock()
+ 
+ 	if tlasIndex == 0 {
+-		return &ValidateAsActionsError{
++		return nil, &ValidateAsActionsError{
+ 			Kind:    ValidateAsActionsErrorUsedUnbuiltTlas,
+ 			Message: fmt.Sprintf("TLAS %q is used before it is built", tlas.Label()),
+ 		}
+@@ -272,25 +316,25 @@ func validateTlasUse(tlas *Tlas, guard SnatchGuard) error {
+ 	for _, blas := range deps {
+ 		blasIndex := blas.BuiltIndex()
+ 		if blasIndex == 0 {
+-			return &ValidateAsActionsError{
++			return nil, &ValidateAsActionsError{
+ 				Kind: ValidateAsActionsErrorUsedUnbuiltBlas,
+ 				Message: fmt.Sprintf("BLAS %q is used before it is built (in TLAS %q)",
+ 					blas.Label(), tlas.Label()),
+ 			}
+ 		}
+ 		if blasIndex > tlasIndex {
+-			return &ValidateAsActionsError{
++			return nil, &ValidateAsActionsError{
+ 				Kind: ValidateAsActionsErrorBlasNewerThanTlas,
+ 				Message: fmt.Sprintf("BLAS %q is newer than the containing TLAS %q",
+ 					blas.Label(), tlas.Label()),
+ 			}
+ 		}
+ 		if blas.Raw(guard) == nil {
+-			return &ValidateAsActionsError{
++			return nil, &ValidateAsActionsError{
+ 				Kind:    ValidateAsActionsErrorDestroyedResource,
+ 				Message: fmt.Sprintf("BLAS %q (in TLAS %q) is destroyed", blas.Label(), tlas.Label()),
+ 			}
+ 		}
+ 	}
+-	return nil
++	return deps, nil
+ }
+diff --git a/internal/encoder/encoder_native.go b/internal/encoder/encoder_native.go
+index e45df11..c181f5d 100644
+--- a/internal/encoder/encoder_native.go
++++ b/internal/encoder/encoder_native.go
+@@ -1271,6 +1271,12 @@ func (cb *CommandBuffer) SetUsedSetsForTest(buffers map[*resource.Buffer]struct{
+ // backs the root package's white-box tests.
+ func (cb *CommandBuffer) TrackedRefs() []*core.ResourceRef { return cb.trackedRefs }
+ 
++// AdoptRef adds a reference the caller already holds to the tracked ones: it is
++// dropped when the GPU has executed the command buffer, or on Release.
++func (cb *CommandBuffer) AdoptRef(ref *core.ResourceRef) {
++	cb.trackedRefs = append(cb.trackedRefs, ref)
++}
++
+ // TakeTrackedRefs returns and clears the ResourceRefs the encoding took. The
+ // queue hands them to the DestroyQueue so they are Drop'd when the GPU
+ // completes the submission.
+diff --git a/internal/hal/metal/api.go b/internal/hal/metal/api.go
+index 055e24b..bf31b75 100644
+--- a/internal/hal/metal/api.go
++++ b/internal/hal/metal/api.go
+@@ -102,7 +102,7 @@ func (i *Instance) EnumerateAdapters(surfaceHint hal.Surface) []hal.ExposedAdapt
+ 			"depth24Stencil8", adapter.formatDepth24Stencil8,
+ 		)
+ 
+-		adapters = append(adapters, hal.ExposedAdapter{
++		exposed := hal.ExposedAdapter{
+ 			Adapter: adapter,
+ 			Info: gputypes.AdapterInfo{
+ 				Name:       deviceName,
+@@ -180,7 +180,11 @@ func (i *Instance) EnumerateAdapters(surfaceHint hal.Surface) []hal.ExposedAdapt
+ 				//   TEXTURE_COMPRESSION        — macOS always has BC; iOS has EAC+ASTC
+ 				DownlevelCapabilities: gputypes.DefaultDownlevelCapabilities(),
+ 			},
+-		})
++		}
++		if supportsRayTracing {
++			applyRayQueryLimits(&exposed.Capabilities.Limits)
++		}
++		adapters = append(adapters, exposed)
+ 	}
+ 
+ 	return adapters
+@@ -211,6 +215,24 @@ func adapterFeaturesWithRayTracing(supportsRayTracing bool) gputypes.Features {
+ 	return features
+ }
+ 
++// applyRayQueryLimits fills the acceleration structure limits of an adapter
++// that supports ray tracing.
++//
++// The BLAS and TLAS counts are Metal's without
++// MTLAccelerationStructureUsageExtendedLimits. Acceleration structures share
++// the buffer argument table, so their per-stage limit is the number of buffer
++// slots less the two Rust reserves (immediates and buffer sizes).
++//
++// Reference: Rust wgpu-hal metal/adapter.rs PrivateCapabilities::capabilities.
++func applyRayQueryLimits(limits *gputypes.Limits) {
++	const maxUsableBuffers = 31 - 2
++	limits.MaxBlasPrimitiveCount = 1 << 28
++	limits.MaxBlasGeometryCount = 1 << 24
++	limits.MaxTlasInstanceCount = 1 << 24
++	limits.MaxAccelerationStructuresPerShaderStage = maxUsableBuffers
++	limits.MaxBuffersAndAccelerationStructuresPerShaderStage = maxUsableBuffers
++}
++
+ // Destroy releases the instance.
+ func (i *Instance) Destroy() {
+ 	// Nothing to release
+diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
+index 4357932..ef595df 100644
+--- a/internal/hal/metal/device.go
++++ b/internal/hal/metal/device.go
+@@ -62,7 +62,13 @@ type Device struct {
+ 	// storage mode selection instead of hasUnifiedMemory.
+ 	isAppleGPU      bool
+ 	icbTranslatorMu sync.Mutex
+-	icbTranslators  map[gputypes.IndexFormat]indexedICBTranslator
++	// asFence orders acceleration structure builds and the passes that trace
++	// them (see waitAccelerationStructureFence); zero without ray tracing.
++	asFence ID // id<MTLFence>
++	// asPlaceholderBuffer stands for the index buffers of size queries (see
++	// sizeQueryEntries); zero without ray tracing.
++	asPlaceholderBuffer ID // id<MTLBuffer>
++	icbTranslators      map[gputypes.IndexFormat]indexedICBTranslator
+ }
+ 
+ // newDevice creates a new Device from a Metal device.
+@@ -114,13 +120,27 @@ func newDevice(adapter *Adapter) (*Device, error) {
+ 		"maxCommandBuffers", maxCommandBuffers,
+ 	)
+ 
++	var asFence, asPlaceholderBuffer ID
++	if adapter.supportsRayTracing {
++		asFence = MsgSend(adapter.raw, Sel("newFence"))
++		asPlaceholderBuffer = MsgSend(adapter.raw, Sel("newBufferWithLength:options:"), 16, uintptr(MTLResourceStorageModePrivate))
++		if asFence == 0 || asPlaceholderBuffer == 0 {
++			Release(asFence)
++			Release(asPlaceholderBuffer)
++			Release(queue)
++			return nil, fmt.Errorf("metal: failed to create the acceleration structure fence or placeholder buffer")
++		}
++	}
++
+ 	return &Device{
+-		raw:              adapter.raw,
+-		commandQueue:     queue,
+-		adapter:          adapter,
+-		cmdBudget:        newCommandBudget(maxCommandBuffers),
+-		hasUnifiedMemory: hasUMA,
+-		isAppleGPU:       isApple,
++		raw:                 adapter.raw,
++		asFence:             asFence,
++		asPlaceholderBuffer: asPlaceholderBuffer,
++		commandQueue:        queue,
++		adapter:             adapter,
++		cmdBudget:           newCommandBudget(maxCommandBuffers),
++		hasUnifiedMemory:    hasUMA,
++		isAppleGPU:          isApple,
+ 	}, nil
+ }
+ 
+@@ -553,6 +573,9 @@ func (d *Device) CreateBindGroup(desc *hal.BindGroupDescriptor) (hal.BindGroup,
+ 			res.handle = r.TextureView
+ 		case gputypes.SamplerBinding:
+ 			res.handle = r.Sampler
++		case gputypes.AccelerationStructureBinding:
++			res.handle = r.AccelerationStructure
++			res.accelerationStructure = true
+ 		}
+ 	}
+ 	return group, nil
+@@ -1639,6 +1662,14 @@ func (d *Device) Destroy() {
+ 		Release(d.eventListener)
+ 		d.eventListener = 0
+ 	}
++	if d.asFence != 0 {
++		Release(d.asFence)
++		d.asFence = 0
++	}
++	if d.asPlaceholderBuffer != 0 {
++		Release(d.asPlaceholderBuffer)
++		d.asPlaceholderBuffer = 0
++	}
+ 	if d.commandQueue != 0 {
+ 		Release(d.commandQueue)
+ 		d.commandQueue = 0
+diff --git a/internal/hal/metal/encoder.go b/internal/hal/metal/encoder.go
+index d4dacf6..c76d2e9 100644
+--- a/internal/hal/metal/encoder.go
++++ b/internal/hal/metal/encoder.go
+@@ -421,10 +421,9 @@ func (e *CommandEncoder) BuildAccelerationStructures(descriptors []hal.BuildAcce
+ 	e.buildAccelerationStructures(descriptors)
+ }
+ 
+-// PlaceAccelerationStructureBarrier is a no-op on Metal.
+-//
+-// Metal handles acceleration structure synchronization internally through
+-// its command buffer scheduling model. Explicit barriers are not required.
++// PlaceAccelerationStructureBarrier is a no-op on Metal: the device's
++// acceleration structure fence orders builds and traces (see
++// ComputePassEncoder.waitAccelerationStructureFence).
+ //
+ // Reference: Rust wgpu-hal metal/command.rs:1881-1885 (empty body).
+ func (e *CommandEncoder) PlaceAccelerationStructureBarrier(_ hal.AccelerationStructureBarrier) {}
+@@ -633,6 +632,9 @@ type RenderPassEncoder struct {
+ 	indexOffset    uint64
+ 	pending        *renderPassPendingState
+ 
++	// asStages holds the stages an acceleration structure was bound to.
++	asStages MTLRenderStages
++
+ 	// bindingSizes holds the usable byte size of each bound buffer, by group
+ 	// and binding. A draw copies these sizes into naga's `_buffer_sizes`
+ 	// argument of each stage that has one.
+@@ -734,6 +736,7 @@ func (e *RenderPassEncoder) replayPendingState() {
+ func (e *RenderPassEncoder) End() {
+ 	e.beginNative()
+ 	if e.raw != 0 {
++		e.updateAccelerationStructureFence()
+ 		_ = MsgSend(e.raw, Sel("endEncoding"))
+ 		Release(e.raw)
+ 		e.raw = 0
+@@ -820,10 +823,20 @@ func (e *RenderPassEncoder) SetBindGroup(index uint32, group hal.BindGroup, offs
+ // fragment stages.
+ var renderStageSelectors = [2]struct {
+ 	stage                    int
++	renderStage              MTLRenderStages
+ 	buffer, texture, sampler string
++	accelerationStructure    string
+ }{
+-	{stageVertex, "setVertexBuffer:offset:atIndex:", "setVertexTexture:atIndex:", "setVertexSamplerState:atIndex:"},
+-	{stageFragment, "setFragmentBuffer:offset:atIndex:", "setFragmentTexture:atIndex:", "setFragmentSamplerState:atIndex:"},
++	{
++		stageVertex, MTLRenderStageVertex,
++		"setVertexBuffer:offset:atIndex:", "setVertexTexture:atIndex:", "setVertexSamplerState:atIndex:",
++		"setVertexAccelerationStructure:atBufferIndex:",
++	},
++	{
++		stageFragment, MTLRenderStageFragment,
++		"setFragmentBuffer:offset:atIndex:", "setFragmentTexture:atIndex:", "setFragmentSamplerState:atIndex:",
++		"setFragmentAccelerationStructure:atBufferIndex:",
++	},
+ }
+ 
+ // applyBindGroup binds each resource of bg for the vertex and fragment
+@@ -843,6 +856,11 @@ func (e *RenderPassEncoder) applyBindGroup(index uint32, bg *BindGroup, offsets
+ 			}
+ 			switch res.kind {
+ 			case mslmap.KindBuffer:
++				if res.accelerationStructure {
++					e.waitAccelerationStructureFence(sel.renderStage)
++					_ = MsgSend(e.raw, Sel(sel.accelerationStructure), res.handle, slot)
++					continue
++				}
+ 				_ = MsgSend(e.raw, Sel(sel.buffer), res.handle, resourceOffset(res, offsets), slot)
+ 			case mslmap.KindTexture:
+ 				_ = MsgSend(e.raw, Sel(sel.texture), res.handle, slot)
+@@ -1127,6 +1145,9 @@ type ComputePassEncoder struct {
+ 	pipeline      *ComputePipeline
+ 	currentLayout *PipelineLayout // set by SetPipeline for SetBindGroup slot offsets
+ 
++	// tracesAS is true once the pass has bound an acceleration structure.
++	tracesAS bool
++
+ 	// bindingSizes holds the usable byte size of each bound buffer, by group
+ 	// and binding. A dispatch copies these sizes into naga's `_buffer_sizes`
+ 	// argument.
+@@ -1136,6 +1157,7 @@ type ComputePassEncoder struct {
+ // End finishes the compute pass.
+ func (e *ComputePassEncoder) End() {
+ 	if e.raw != 0 {
++		e.updateAccelerationStructureFence()
+ 		_ = MsgSend(e.raw, Sel("endEncoding"))
+ 		Release(e.raw)
+ 		e.raw = 0
+@@ -1171,6 +1193,11 @@ func (e *ComputePassEncoder) SetBindGroup(index uint32, group hal.BindGroup, off
+ 		}
+ 		switch res.kind {
+ 		case mslmap.KindBuffer:
++			if res.accelerationStructure {
++				e.waitAccelerationStructureFence()
++				_ = MsgSend(e.raw, Sel("setAccelerationStructure:atBufferIndex:"), res.handle, slot)
++				continue
++			}
+ 			_ = MsgSend(e.raw, Sel("setBuffer:offset:atIndex:"), res.handle, resourceOffset(res, offsets), slot)
+ 		case mslmap.KindTexture:
+ 			_ = MsgSend(e.raw, Sel("setTexture:atIndex:"), res.handle, slot)
+diff --git a/internal/hal/metal/raytracing.go b/internal/hal/metal/raytracing.go
+index b677a8c..a4b8c1a 100644
+--- a/internal/hal/metal/raytracing.go
++++ b/internal/hal/metal/raytracing.go
+@@ -7,7 +7,10 @@ package metal
+ 
+ import (
+ 	"encoding/binary"
++	"fmt"
+ 	"math"
++	"runtime"
++	"slices"
+ 	"unsafe"
+ 
+ 	"github.com/gogpu/gputypes"
+@@ -57,6 +60,17 @@ const (
+ 	MTLAccelerationStructureUsageExtendedLimits  MTLAccelerationStructureUsage = 1 << 2
+ )
+ 
++// mtlMatrixLayoutRowMajor is MTLMatrixLayoutRowMajor (macOS 15, iOS 18).
++const mtlMatrixLayoutRowMajor = 1
++
++// MTLRenderStages is a mask of render pipeline stages.
++type MTLRenderStages NSUInteger
++
++const (
++	MTLRenderStageVertex   MTLRenderStages = 1 << 0
++	MTLRenderStageFragment MTLRenderStages = 1 << 1
++)
++
+ // MTLAccelerationStructureInstanceDescriptorType identifies instance layout.
+ type MTLAccelerationStructureInstanceDescriptorType NSUInteger
+ 
+@@ -88,7 +102,7 @@ const (
+ //
+ // Total = 72 bytes, 8-byte aligned (checked with sizeof and offsetof against
+ // the SDK header). The BLAS must be resident when a shader traces the TLAS:
+-// the encoder that dispatches it calls useResource: on each BLAS.
++// see Queue.SetAccelerationStructureDependencies.
+ 
+ const mtlASInstanceDescriptorSize = 72
+ 
+@@ -112,7 +126,7 @@ func (d *Device) getAccelerationStructureBuildSizes(desc *hal.GetAccelerationStr
+ 	pool := NewAutoreleasePool()
+ 	defer pool.Drain()
+ 
+-	mtlDesc := mapAccelerationStructureDescriptor(desc.Entries, desc.Flags)
++	mtlDesc := mapAccelerationStructureDescriptor(d.sizeQueryEntries(desc.Entries), desc.Flags)
+ 	if mtlDesc == 0 {
+ 		return hal.AccelerationStructureBuildSizes{}
+ 	}
+@@ -136,6 +150,29 @@ func (d *Device) getAccelerationStructureBuildSizes(desc *hal.GetAccelerationStr
+ 	}
+ }
+ 
++// sizeQueryEntries returns entries with a placeholder index buffer in each
++// indexed geometry that has none. The core queries the sizes before the
++// buffers exist, and Metal reports a smaller scratch size for a geometry
++// without an index buffer, whatever its index type. No other buffer changes
++// the sizes. Rust wgpu-core passes its zero_buffer for the same purpose.
++func (d *Device) sizeQueryEntries(entries *hal.AccelerationStructureEntries) *hal.AccelerationStructureEntries {
++	if d.asPlaceholderBuffer == 0 || len(entries.Triangles) == 0 {
++		return entries
++	}
++	out := *entries
++	out.Triangles = slices.Clone(entries.Triangles)
++	for i := range out.Triangles {
++		tri := &out.Triangles[i]
++		if tri.Indices == nil || tri.Indices.Buffer != nil {
++			continue
++		}
++		indices := *tri.Indices
++		indices.Buffer = &Buffer{raw: d.asPlaceholderBuffer}
++		tri.Indices = &indices
++	}
++	return &out
++}
++
+ // mtlASSizesType describes MTLAccelerationStructureSizes =
+ // { NSUInteger, NSUInteger, NSUInteger }.
+ var mtlASSizesType = mtlSizeType // same layout: 3 x uint64
+@@ -243,14 +280,17 @@ func mapTrianglesDescriptor(triangles []hal.AccelerationStructureTriangles) ID {
+ 			}
+ 		}
+ 		_ = MsgSend(geomDesc, Sel("setVertexStride:"), uintptr(tri.VertexStride))
++		// MTLAttributeFormat has the values of MTLVertexFormat.
++		_ = MsgSend(geomDesc, Sel("setVertexFormat:"), uintptr(vertexFormatToMTL(tri.VertexFormat)))
+ 
+ 		// Index buffer
+ 		if tri.Indices != nil {
++			// The count does not depend on the buffer: a size query has none.
++			_ = MsgSend(geomDesc, Sel("setIndexType:"), uintptr(indexFormatToMTL(tri.Indices.Format)))
++			_ = MsgSend(geomDesc, Sel("setTriangleCount:"), uintptr(tri.Indices.Count/3))
+ 			if buf, ok := tri.Indices.Buffer.(*Buffer); ok && buf != nil {
+ 				_ = MsgSend(geomDesc, Sel("setIndexBuffer:"), uintptr(buf.raw))
+ 				_ = MsgSend(geomDesc, Sel("setIndexBufferOffset:"), uintptr(tri.Indices.Offset))
+-				_ = MsgSend(geomDesc, Sel("setIndexType:"), uintptr(indexFormatToMTL(tri.Indices.Format)))
+-				_ = MsgSend(geomDesc, Sel("setTriangleCount:"), uintptr(tri.Indices.Count/3))
+ 			}
+ 		} else {
+ 			_ = MsgSend(geomDesc, Sel("setTriangleCount:"), uintptr(tri.VertexCount/3))
+@@ -261,16 +301,14 @@ func mapTrianglesDescriptor(triangles []hal.AccelerationStructureTriangles) ID {
+ 			if buf, ok := tri.Transform.Buffer.(*Buffer); ok && buf != nil {
+ 				_ = MsgSend(geomDesc, Sel("setTransformationMatrixBuffer:"), uintptr(buf.raw))
+ 				_ = MsgSend(geomDesc, Sel("setTransformationMatrixBufferOffset:"), uintptr(tri.Transform.Offset))
++				// WebGPU's transform is a row-major 3x4 matrix, as Vulkan's;
++				// Metal reads a column-major one by default.
++				_ = MsgSend(geomDesc, Sel("setTransformationMatrixLayout:"), uintptr(mtlMatrixLayoutRowMajor))
+ 			}
+ 		}
+ 
+ 		// Geometry flags
+-		if tri.Flags.Contains(gputypes.ASGeometryFlagOpaque) {
+-			msgSendVoid(geomDesc, Sel("setOpaque:"), argBool(true))
+-		}
+-		if !tri.Flags.Contains(gputypes.ASGeometryFlagNoDuplicateAnyHitInvocation) {
+-			_ = MsgSend(geomDesc, Sel("setAllowDuplicateIntersectionFunctionInvocation:"), uintptr(1))
+-		}
++		setGeometryFlags(geomDesc, tri.Flags)
+ 
+ 		_ = MsgSend(arr, Sel("addObject:"), uintptr(geomDesc))
+ 	}
+@@ -290,6 +328,14 @@ func mapTrianglesDescriptor(triangles []hal.AccelerationStructureTriangles) ID {
+ 	return primDesc
+ }
+ 
++// setGeometryFlags sets both flags whatever their value, so that nothing
++// depends on Metal's defaults.
++func setGeometryFlags(geomDesc ID, flags gputypes.AccelerationStructureGeometryFlags) {
++	msgSendVoid(geomDesc, Sel("setOpaque:"), argBool(flags.Contains(gputypes.ASGeometryFlagOpaque)))
++	msgSendVoid(geomDesc, Sel("setAllowDuplicateIntersectionFunctionInvocation:"),
++		argBool(!flags.Contains(gputypes.ASGeometryFlagNoDuplicateAnyHitInvocation)))
++}
++
+ // mapAABBsDescriptor creates an MTLPrimitiveAccelerationStructureDescriptor
+ // for AABB geometry.
+ func mapAABBsDescriptor(aabbs []hal.AccelerationStructureAABBs) ID {
+@@ -322,12 +368,7 @@ func mapAABBsDescriptor(aabbs []hal.AccelerationStructureAABBs) ID {
+ 		_ = MsgSend(geomDesc, Sel("setBoundingBoxCount:"), uintptr(aabb.Count))
+ 		_ = MsgSend(geomDesc, Sel("setBoundingBoxStride:"), uintptr(aabb.Stride))
+ 
+-		if aabb.Flags.Contains(gputypes.ASGeometryFlagOpaque) {
+-			msgSendVoid(geomDesc, Sel("setOpaque:"), argBool(true))
+-		}
+-		if !aabb.Flags.Contains(gputypes.ASGeometryFlagNoDuplicateAnyHitInvocation) {
+-			_ = MsgSend(geomDesc, Sel("setAllowDuplicateIntersectionFunctionInvocation:"), uintptr(1))
+-		}
++		setGeometryFlags(geomDesc, aabb.Flags)
+ 
+ 		_ = MsgSend(arr, Sel("addObject:"), uintptr(geomDesc))
+ 	}
+@@ -431,9 +472,111 @@ func (e *CommandEncoder) enterAccelerationStructureEncoder() ID {
+ 		return 0
+ 	}
+ 	Retain(encoder)
++	if e.device != nil && e.device.asFence != 0 {
++		_ = MsgSend(encoder, Sel("waitForFence:"), uintptr(e.device.asFence))
++	}
+ 	return encoder
+ }
+ 
++// endAccelerationStructureEncoder ends and releases an encoder returned by
++// enterAccelerationStructureEncoder.
++func (e *CommandEncoder) endAccelerationStructureEncoder(encoder ID) {
++	if e.device != nil && e.device.asFence != 0 {
++		_ = MsgSend(encoder, Sel("updateFence:"), uintptr(e.device.asFence))
++	}
++	_ = MsgSend(encoder, Sel("endEncoding"))
++	Release(encoder)
++}
++
++// waitAccelerationStructureFence makes the pass wait for every earlier
++// acceleration structure build and trace. It is called when the pass binds a
++// TLAS.
++//
++// Metal's hazard tracking orders encoders by the resources they are given.
++// A TLAS names its BLASes by GPU resource ID, so Metal does not see that a
++// TLAS build or a trace reads them: nothing would order a BLAS build before
++// the TLAS build that reads it, or a trace before a later rebuild of the BLAS.
++// One device-wide fence does: acceleration structure encoders and passes that
++// bind a TLAS wait on it first and update it last. Metal evaluates fences in
++// submission order across the command buffers of a queue. Passes that trace no
++// TLAS are not affected.
++func (e *ComputePassEncoder) waitAccelerationStructureFence() {
++	if e.tracesAS || e.device == nil || e.device.asFence == 0 {
++		return
++	}
++	e.tracesAS = true
++	_ = MsgSend(e.raw, Sel("waitForFence:"), uintptr(e.device.asFence))
++}
++
++func (e *ComputePassEncoder) updateAccelerationStructureFence() {
++	if e.tracesAS {
++		_ = MsgSend(e.raw, Sel("updateFence:"), uintptr(e.device.asFence))
++	}
++}
++
++// waitAccelerationStructureFence is the render pass counterpart of
++// ComputePassEncoder.waitAccelerationStructureFence, for one stage.
++func (e *RenderPassEncoder) waitAccelerationStructureFence(stage MTLRenderStages) {
++	if e.asStages&stage != 0 || e.device == nil || e.device.asFence == 0 {
++		return
++	}
++	e.asStages |= stage
++	_ = MsgSend(e.raw, Sel("waitForFence:beforeStages:"), uintptr(e.device.asFence), uintptr(stage))
++}
++
++func (e *RenderPassEncoder) updateAccelerationStructureFence() {
++	if e.asStages != 0 {
++		_ = MsgSend(e.raw, Sel("updateFence:afterStages:"), uintptr(e.device.asFence), uintptr(e.asStages))
++	}
++}
++
++var _ hal.AccelerationStructureDependencySetter = (*Queue)(nil)
++
++// SetAccelerationStructureDependencies keeps the BLASes that the TLASes used
++// by commandBuffers reference resident while the command buffers execute, with
++// an MTLResidencySet (macOS 15, iOS 18: the versions DeviceSupportsRayTracing
++// asks for). Call it before the command buffers are committed.
++//
++// Reference: Rust wgpu-hal metal/command.rs set_acceleration_structure_dependencies.
++func (q *Queue) SetAccelerationStructureDependencies(commandBuffers []hal.CommandBuffer, dependencies []hal.AccelerationStructure) error {
++	if len(commandBuffers) == 0 || len(dependencies) == 0 {
++		return nil
++	}
++	pool := NewAutoreleasePool()
++	defer pool.Drain()
++
++	desc := MsgSend(MsgSend(ID(GetClass("MTLResidencySetDescriptor")), Sel("alloc")), Sel("init"))
++	if desc == 0 {
++		return fmt.Errorf("metal: failed to create MTLResidencySetDescriptor")
++	}
++	defer Release(desc)
++	_ = MsgSend(desc, Sel("setInitialCapacity:"), uintptr(len(dependencies)))
++
++	var nsErr ID
++	var pinner runtime.Pinner
++	pinner.Pin(&nsErr)
++	set := MsgSend(q.device.raw, Sel("newResidencySetWithDescriptor:error:"), uintptr(desc), uintptr(unsafe.Pointer(&nsErr)))
++	pinner.Unpin()
++	if set == 0 {
++		return fmt.Errorf("metal: failed to create residency set: %s", formatNSError(nsErr))
++	}
++	// The command buffers retain the set, and the set its allocations.
++	defer Release(set)
++
++	for _, dependency := range dependencies {
++		if as, ok := dependency.(*AccelerationStructure); ok && as != nil && as.raw != 0 {
++			_ = MsgSend(set, Sel("addAllocation:"), uintptr(as.raw))
++		}
++	}
++	_ = MsgSend(set, Sel("commit"))
++	for _, buffer := range commandBuffers {
++		if cb, ok := buffer.(*CommandBuffer); ok && cb != nil && cb.raw != 0 {
++			_ = MsgSend(cb.raw, Sel("useResidencySet:"), uintptr(set))
++		}
++	}
++	return nil
++}
++
+ // buildAccelerationStructures builds one or more acceleration structures.
+ //
+ // Creates a transient MTLAccelerationStructureCommandEncoder and issues either
+@@ -453,10 +596,7 @@ func (e *CommandEncoder) buildAccelerationStructures(descriptors []hal.BuildAcce
+ 	if encoder == 0 {
+ 		return
+ 	}
+-	defer func() {
+-		_ = MsgSend(encoder, Sel("endEncoding"))
+-		Release(encoder)
+-	}()
++	defer e.endAccelerationStructureEncoder(encoder)
+ 
+ 	pool := NewAutoreleasePool()
+ 	defer pool.Drain()
+@@ -533,10 +673,7 @@ func (e *CommandEncoder) copyAccelerationStructure(src, dst hal.AccelerationStru
+ 	if encoder == 0 {
+ 		return
+ 	}
+-	defer func() {
+-		_ = MsgSend(encoder, Sel("endEncoding"))
+-		Release(encoder)
+-	}()
++	defer e.endAccelerationStructureEncoder(encoder)
+ 
+ 	switch copyMode {
+ 	case gputypes.AccelerationStructureCopyModeClone:
+@@ -573,10 +710,7 @@ func (e *CommandEncoder) readAccelerationStructureCompactSize(accelStruct hal.Ac
+ 	if encoder == 0 {
+ 		return
+ 	}
+-	defer func() {
+-		_ = MsgSend(encoder, Sel("endEncoding"))
+-		Release(encoder)
+-	}()
++	defer e.endAccelerationStructureEncoder(encoder)
+ 
+ 	_ = MsgSend(encoder,
+ 		Sel("writeCompactedAccelerationStructureSize:toBuffer:offset:"),
+diff --git a/internal/hal/metal/resource.go b/internal/hal/metal/resource.go
+index 4d67696..adc134b 100644
+--- a/internal/hal/metal/resource.go
++++ b/internal/hal/metal/resource.go
+@@ -214,9 +214,14 @@ type BindGroup struct {
+ // built by metal/device.rs create_bind_group.
+ type bindGroupResource struct {
+ 	kind mslmap.Kind
+-	// handle is the id<MTLBuffer>, id<MTLTexture> or id<MTLSamplerState>;
+-	// zero if the bind group has no resource for the entry.
++	// handle is the id<MTLBuffer>, id<MTLTexture>, id<MTLSamplerState> or
++	// id<MTLAccelerationStructure>; zero if the bind group has no resource
++	// for the entry.
+ 	handle uintptr
++	// accelerationStructure is true if handle is an acceleration structure.
++	// It takes a slot of the buffer argument table (kind is KindBuffer) but
++	// has its own encoder selector.
++	accelerationStructure bool
+ 	// offset is the buffer offset of the binding, before the dynamic offset.
+ 	offset uint64
+ 	// dynamicIndex is the index of the binding's dynamic offset among the
+diff --git a/internal/hal/raytracing.go b/internal/hal/raytracing.go
+index 5063654..1703a31 100644
+--- a/internal/hal/raytracing.go
++++ b/internal/hal/raytracing.go
+@@ -142,3 +142,17 @@ type TlasInstance struct {
+ 	BlasAddress                    uint64
+ 	ShaderBindingTableRecordOffset uint32
+ }
++
++// AccelerationStructureDependencySetter is an optional Queue capability for
++// backends whose TLASes name their BLASes by address without keeping them
++// resident (Metal). Before submitting command buffers that build or trace a
++// TLAS, the core passes the BLASes the TLAS instances reference; the backend
++// makes them resident while the command buffers execute.
++//
++// It runs at submit and not when a bind group is set, because the BLASes of a
++// TLAS are only known once every earlier build in the submission is.
++//
++// Reference: Rust wgpu-hal CommandEncoder::set_acceleration_structure_dependencies.
++type AccelerationStructureDependencySetter interface {
++	SetAccelerationStructureDependencies(commandBuffers []CommandBuffer, dependencies []AccelerationStructure) error
++}
+diff --git a/internal/queue/queue_native.go b/internal/queue/queue_native.go
+index bef9a2d..0e83354 100644
+--- a/internal/queue/queue_native.go
++++ b/internal/queue/queue_native.go
+@@ -189,10 +189,14 @@ func (q *Queue) submitLocked(commandBuffers []*encoder.CommandBuffer) (uint64, e
+ 			return 0, err
+ 		}
+ 	}
+-	if err := q.validateAccelerationStructureActions(commandBuffers); err != nil {
++	blasDependencies, err := q.validateAccelerationStructureActions(commandBuffers)
++	if err != nil {
+ 		q.device.ReportSubmitValidationError(err.Error())
+ 		return 0, err
+ 	}
++	if err := q.setAccelerationStructureDependencies(commandBuffers, blasDependencies); err != nil {
++		return 0, err
++	}
+ 
+ 	// Flush pending writes (the domain takes its own lock), then go on to
+ 	// HAL submit without it.
+@@ -1149,16 +1153,44 @@ func releaseSubmittedInternal(commandBuffers []*encoder.CommandBuffer) {
+ // order, assigning build indices (Rust validate_acceleration_structure_actions).
+ // Runs after every command buffer passed validateCommandBufferForSubmit, so a
+ // rejected Submit assigns no build index.
+-func (q *Queue) validateAccelerationStructureActions(commandBuffers []*encoder.CommandBuffer) error {
++//
++// The result holds the BLASes each command buffer reads through a TLAS, or is
++// nil if there are none. The command buffers keep them alive until the GPU is
++// done.
++func (q *Queue) validateAccelerationStructureActions(commandBuffers []*encoder.CommandBuffer) ([][]*core.Blas, error) {
+ 	if q.device == nil || q.device.Core() == nil {
+-		return nil
++		return nil, nil
+ 	}
+ 	coreBuffers := make([]*core.CoreCommandBuffer, 0, len(commandBuffers))
+ 	for _, cb := range commandBuffers {
+ 		coreBuffers = append(coreBuffers, cb.Core())
+ 	}
+-	if err := q.device.Core().ValidateAccelerationStructureActions(coreBuffers); err != nil {
+-		return fmt.Errorf("wgpu: Submit: %w", err)
++	dependencies, err := q.device.Core().ValidateAccelerationStructureActions(coreBuffers)
++	if err != nil {
++		return nil, fmt.Errorf("wgpu: Submit: %w", err)
++	}
++	for i, blases := range dependencies {
++		for _, blas := range blases {
++			commandBuffers[i].AdoptRef(blas.Ref)
++		}
++	}
++	return dependencies, nil
++}
++
++// setAccelerationStructureDependencies tells a backend that needs it which
++// BLASes each command buffer reads through a TLAS.
++func (q *Queue) setAccelerationStructureDependencies(commandBuffers []*encoder.CommandBuffer, dependencies [][]*core.Blas) error {
++	setter, ok := q.hal.(hal.AccelerationStructureDependencySetter)
++	if !ok {
++		return nil
++	}
++	for i, blases := range dependencies {
++		if len(blases) == 0 {
++			continue
++		}
++		if err := setter.SetAccelerationStructureDependencies(commandBuffers[i].HALBufferList(), q.device.Core().RawBlases(blases)); err != nil {
++			return fmt.Errorf("wgpu: Submit: %w", err)
++		}
+ 	}
+ 	return nil
+ }
+diff --git a/raytracing_trace_test.go b/raytracing_trace_test.go
+new file mode 100644
+index 0000000..d7a1907
+--- /dev/null
++++ b/raytracing_trace_test.go
+@@ -0,0 +1,481 @@
++//go:build !rust && !(js && wasm)
++
++package wgpu
++
++import (
++	"context"
++	"encoding/binary"
++	"math"
++	"testing"
++
++	"github.com/gogpu/gputypes"
++)
++
++// These tests trace rays on a GPU and compare the hits with the geometry; they
++// need an adapter that offers FeatureRayQuery.
++
++// newTracingTestDevice returns a device that can run ray queries.
++func newTracingTestDevice(t *testing.T) *Device {
++	t.Helper()
++	instance, err := CreateInstance(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer instance.Release()
++	found := false
++	for _, adapter := range instance.EnumerateAdapters() {
++		found = found || adapter.Features().Contains(gputypes.FeatureRayQuery)
++		adapter.Release()
++	}
++	if !found {
++		t.Skip("no adapter offers FeatureRayQuery")
++	}
++	device := newRayTracingTestDevice(t, true)
++	if device.Limits().MaxAccelerationStructuresPerShaderStage == 0 {
++		t.Fatal("the adapter offers FeatureRayQuery with no acceleration structure binding")
++	}
++	return device
++}
++
++func rtInitBuffer(t *testing.T, device *Device, data []byte, usage gputypes.BufferUsage) *Buffer {
++	t.Helper()
++	buffer, err := device.CreateBuffer(&BufferDescriptor{Size: uint64(len(data)), Usage: usage | BufferUsageCopyDst})
++	if err != nil {
++		t.Fatalf("CreateBuffer: %v", err)
++	}
++	t.Cleanup(buffer.Release)
++	if err := device.Queue().WriteBuffer(buffer, 0, data); err != nil {
++		t.Fatalf("WriteBuffer: %v", err)
++	}
++	return buffer
++}
++
++// rtBlas creates a BLAS of one geometry with sizes taken from the geometry.
++func rtBlas(t *testing.T, device *Device, flags gputypes.AccelerationStructureFlags, geometry BlasGeometries) BlasBuildEntry {
++	t.Helper()
++	var sizes gputypes.BlasGeometrySizeDescriptors
++	for _, g := range geometry.Triangles {
++		sizes.Triangles = append(sizes.Triangles, *g.Size)
++	}
++	for _, g := range geometry.AABBs {
++		sizes.AABBs = append(sizes.AABBs, *g.Size)
++	}
++	blas, err := device.CreateBlas(&gputypes.CreateBlasDescriptor{Flags: flags}, sizes)
++	if err != nil {
++		t.Fatalf("CreateBlas: %v", err)
++	}
++	t.Cleanup(blas.Release)
++	return BlasBuildEntry{Blas: blas, Geometry: geometry}
++}
++
++type rtRay struct{ origin, dir [3]float32 }
++
++type rtHit struct {
++	kind, primitive, custom, candidates uint32
++	t                                   float32
++}
++
++const rtTracePrelude = `enable wgpu_ray_query;
++struct Ray { origin: vec3<f32>, dir: vec3<f32> }
++struct Hit { kind: u32, primitive: u32, custom: u32, candidates: u32, t: f32 }
++@group(0) @binding(0) var acc: acceleration_structure;
++@group(0) @binding(1) var<storage, read> rays: array<Ray>;
++@group(0) @binding(2) var<storage, read_write> hits: array<Hit>;
++@compute @workgroup_size(1)
++fn main(@builtin(global_invocation_id) id: vec3<u32>) {
++    let ray = rays[id.x];
++    var candidates = 0u;
++    var q: ray_query;
++    rayQueryInitialize(&q, acc, RayDesc(0u, 0xFFu, 0.0, 1000.0, ray.origin, ray.dir));
++`
++
++const rtTraceEnd = `
++    let hit = rayQueryGetCommittedIntersection(&q);
++    hits[id.x] = Hit(hit.kind, hit.primitive_index, hit.instance_custom_data, candidates, hit.t);
++}`
++
++// rtTracer traces rays in a TLAS.
++type rtTracer struct {
++	device         *Device
++	pipeline       *ComputePipeline
++	group          *BindGroup
++	hits, readback *Buffer
++	rays           uint32
++	hitBytes       uint64
++}
++
++// newRTTracer returns a tracer whose shader runs traverse on the query q.
++func newRTTracer(t *testing.T, device *Device, tlas *Tlas, traverse string, rays ...rtRay) *rtTracer {
++	t.Helper()
++	must := func(err error) {
++		t.Helper()
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	shader, err := device.CreateShaderModule(&ShaderModuleDescriptor{WGSL: rtTracePrelude + traverse + rtTraceEnd})
++	must(err)
++	t.Cleanup(shader.Release)
++	storage := func(binding uint32, kind gputypes.BufferBindingType) gputypes.BindGroupLayoutEntry {
++		return gputypes.BindGroupLayoutEntry{Binding: binding, Visibility: gputypes.ShaderStageCompute,
++			Buffer: &gputypes.BufferBindingLayout{Type: kind}}
++	}
++	bgl, err := device.CreateBindGroupLayout(&BindGroupLayoutDescriptor{Entries: []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{}},
++		storage(1, gputypes.BufferBindingTypeReadOnlyStorage),
++		storage(2, gputypes.BufferBindingTypeStorage),
++	}})
++	must(err)
++	t.Cleanup(bgl.Release)
++	layout, err := device.CreatePipelineLayout(&PipelineLayoutDescriptor{BindGroupLayouts: []*BindGroupLayout{bgl}})
++	must(err)
++	t.Cleanup(layout.Release)
++	pipeline, err := device.CreateComputePipeline(&ComputePipelineDescriptor{Layout: layout, Module: shader, EntryPoint: "main"})
++	must(err)
++	t.Cleanup(pipeline.Release)
++
++	var data []float32
++	for _, r := range rays {
++		data = append(data, r.origin[0], r.origin[1], r.origin[2], 0, r.dir[0], r.dir[1], r.dir[2], 0)
++	}
++	tr := &rtTracer{device: device, pipeline: pipeline, rays: uint32(len(rays)), hitBytes: uint64(20 * len(rays))}
++	rayBuffer := rtInitBuffer(t, device, f32Bytes(data...), BufferUsageStorage)
++	tr.hits, err = device.CreateBuffer(&BufferDescriptor{Size: tr.hitBytes, Usage: BufferUsageStorage | BufferUsageCopySrc})
++	must(err)
++	t.Cleanup(tr.hits.Release)
++	tr.readback, err = device.CreateBuffer(&BufferDescriptor{Size: tr.hitBytes, Usage: BufferUsageMapRead | BufferUsageCopyDst})
++	must(err)
++	t.Cleanup(tr.readback.Release)
++	tr.group, err = device.CreateBindGroup(&BindGroupDescriptor{Layout: bgl, Entries: []BindGroupEntry{
++		{Binding: 0, AccelerationStructure: tlas},
++		{Binding: 1, Buffer: rayBuffer, Size: rayBuffer.Size()},
++		{Binding: 2, Buffer: tr.hits, Size: tr.hitBytes},
++	}})
++	must(err)
++	t.Cleanup(tr.group.Release)
++	return tr
++}
++
++// record records the trace and the copy of its hits.
++func (tr *rtTracer) record(t *testing.T, encoder *CommandEncoder) {
++	t.Helper()
++	pass, err := encoder.BeginComputePass(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pass.SetPipeline(tr.pipeline)
++	pass.SetBindGroup(0, tr.group, nil)
++	pass.Dispatch(tr.rays, 1, 1)
++	if err := pass.End(); err != nil {
++		t.Fatal(err)
++	}
++	encoder.CopyBufferToBuffer(tr.hits, 0, tr.readback, 0, tr.hitBytes)
++}
++
++func (tr *rtTracer) read(t *testing.T) []rtHit {
++	t.Helper()
++	if err := tr.readback.Map(context.Background(), MapModeRead, 0, tr.hitBytes); err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = tr.readback.Unmap() }()
++	mapped, err := tr.readback.MappedRange(0, tr.hitBytes)
++	if err != nil {
++		t.Fatal(err)
++	}
++	data := mapped.Bytes()
++	hits := make([]rtHit, tr.rays)
++	for i := range hits {
++		word := func(n int) uint32 { return binary.LittleEndian.Uint32(data[20*i+4*n:]) }
++		hits[i] = rtHit{word(0), word(1), word(2), word(3), math.Float32frombits(word(4))}
++	}
++	return hits
++}
++
++// rtSubmit records with each function into one command buffer and submits it.
++func rtSubmit(t *testing.T, device *Device, record ...func(*CommandEncoder)) {
++	t.Helper()
++	encoder, err := device.CreateCommandEncoder(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, f := range record {
++		f(encoder)
++	}
++	cmd, err := encoder.Finish()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := device.Queue().Submit(cmd); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (tr *rtTracer) trace(t *testing.T) []rtHit {
++	t.Helper()
++	rtSubmit(t, tr.device, func(e *CommandEncoder) { tr.record(t, e) })
++	return tr.read(t)
++}
++
++// wantHits compares hits; one of kind none has no other field but candidates.
++func wantHits(t *testing.T, got []rtHit, want ...rtHit) {
++	t.Helper()
++	for i, w := range want {
++		g := got[i]
++		if g.kind == 0 {
++			g = rtHit{candidates: g.candidates}
++		}
++		dt := math.Abs(float64(g.t - w.t))
++		g.t = w.t
++		if g != w || dt > 1e-3 {
++			t.Errorf("ray %d: got %+v, want %+v", i, got[i], w)
++		}
++	}
++}
++
++const (
++	rtProceedOnce  = `rayQueryProceed(&q);`
++	rtKindTriangle = 1
++	rtKindBox      = 2
++)
++
++func down(x, y float32) rtRay { return rtRay{[3]float32{x, y, 5}, [3]float32{0, 0, -1}} }
++
++// TestRayQuery_IndexedGrid traces a mesh of 20000 indexed triangles: a size
++// query that misses the triangle count makes a structure too small for it.
++func TestRayQuery_IndexedGrid(t *testing.T) {
++	device := newTracingTestDevice(t)
++	const n = 100
++	var positions []float32
++	var indices []byte
++	for y := 0; y <= n; y++ {
++		for x := 0; x <= n; x++ {
++			positions = append(positions, float32(x), float32(y), 0)
++		}
++	}
++	for y := uint32(0); y < n; y++ {
++		for x := uint32(0); x < n; x++ {
++			a := y*(n+1) + x
++			for _, i := range []uint32{a, a + 1, a + n + 1, a + 1, a + n + 2, a + n + 1} {
++				indices = binary.LittleEndian.AppendUint32(indices, i)
++			}
++		}
++	}
++	format, count, first := gputypes.IndexFormatUint32, uint32(len(indices)/4), uint32(0)
++	entry := rtBlas(t, device, ASFlagPreferFastTrace, BlasGeometries{Triangles: []BlasTriangleGeometry{{
++		Size: &gputypes.BlasTriangleGeometrySizeDescriptor{VertexFormat: gputypes.VertexFormatFloat32x3,
++			VertexCount: uint32(len(positions) / 3), IndexFormat: &format, IndexCount: &count, Flags: ASGeometryFlagOpaque},
++		VertexBuffer: rtInitBuffer(t, device, f32Bytes(positions...), BufferUsageBlasInput), VertexStride: 12,
++		IndexBuffer: rtInitBuffer(t, device, indices, BufferUsageBlasInput), FirstIndex: &first,
++	}}})
++	tlas := newRTTlas(t, device, 1)
++	tlas.SetInstance(0, NewTlasInstance(entry.Blas, identity3x4, 7, 0xff))
++	if err := buildAndSubmit(t, device, []BlasBuildEntry{entry}, []*Tlas{tlas}); err != nil {
++		t.Fatal(err)
++	}
++	// Built and traced by different submissions.
++	wantHits(t, newRTTracer(t, device, tlas, rtProceedOnce,
++		down(0.25, 0.25), down(99.75, 99.75), down(50.75, 20.75), down(-1, 5)).trace(t),
++		rtHit{kind: rtKindTriangle, primitive: 0, custom: 7, t: 5},
++		rtHit{kind: rtKindTriangle, primitive: 2*n*n - 1, custom: 7, t: 5},
++		rtHit{kind: rtKindTriangle, primitive: 2*(20*n+50) + 1, custom: 7, t: 5},
++		rtHit{})
++}
++
++// TestRayQuery_BlasTransform: the 3x4 transform of a geometry is row-major.
++func TestRayQuery_BlasTransform(t *testing.T) {
++	device := newTracingTestDevice(t)
++	offset := uint64(0)
++	entry := rtBlas(t, device, ASFlagPreferFastTrace|ASFlagUseTransform, BlasGeometries{Triangles: []BlasTriangleGeometry{{
++		Size:         &gputypes.BlasTriangleGeometrySizeDescriptor{VertexFormat: gputypes.VertexFormatFloat32x3, VertexCount: 3, Flags: ASGeometryFlagOpaque},
++		VertexBuffer: rtInitBuffer(t, device, f32Bytes(-1, -1, 0, 1, -1, 0, 0, 1, 0), BufferUsageBlasInput), VertexStride: 12,
++		// A quarter turn about z, then a move by (10, 20, 2).
++		TransformBuffer:       rtInitBuffer(t, device, f32Bytes(0, -1, 0, 10, 1, 0, 0, 20, 0, 0, 1, 2), BufferUsageBlasInput),
++		TransformBufferOffset: &offset,
++	}}})
++	tlas := newRTTlas(t, device, 1)
++	tlas.SetInstance(0, NewTlasInstance(entry.Blas, identity3x4, 0, 0xff))
++	if err := buildAndSubmit(t, device, []BlasBuildEntry{entry}, []*Tlas{tlas}); err != nil {
++		t.Fatal(err)
++	}
++	// The triangle's apex (0, 1) goes to (9, 20), its base to x = 11.
++	wantHits(t, newRTTracer(t, device, tlas, rtProceedOnce,
++		down(9.2, 20), down(10.9, 20.9), down(9.2, 20.9), down(0, 0)).trace(t),
++		rtHit{kind: rtKindTriangle, t: 3}, rtHit{kind: rtKindTriangle, t: 3}, rtHit{}, rtHit{})
++}
++
++// TestRayQuery_RebuildInOneSubmission: a trace sees the build recorded before
++// it, not the one after, and keeps the BLASes its TLAS was built from alive
++// although the TLAS no longer refers to them.
++func TestRayQuery_RebuildInOneSubmission(t *testing.T) {
++	device := newTracingTestDevice(t)
++	first, second := newRTTriangle(t, device, BufferUsageBlasInput), newRTTriangle(t, device, BufferUsageBlasInput)
++	tlas := newRTTlas(t, device, 1)
++	rays := []rtRay{down(0, 0), down(10, 0)}
++	before, after := newRTTracer(t, device, tlas, rtProceedOnce, rays...), newRTTracer(t, device, tlas, rtProceedOnce, rays...)
++	moved := identity3x4
++	moved[3] = 10
++
++	rtSubmit(t, device,
++		func(e *CommandEncoder) {
++			tlas.SetInstance(0, NewTlasInstance(first.blas, identity3x4, 1, 0xff))
++			e.BuildAccelerationStructures([]BlasBuildEntry{first.buildEntry()}, []*Tlas{tlas})
++			before.record(t, e)
++		},
++		func(e *CommandEncoder) {
++			tlas.SetInstance(0, NewTlasInstance(second.blas, moved, 2, 0xff))
++			first.blas.Release()
++			e.BuildAccelerationStructures([]BlasBuildEntry{second.buildEntry()}, []*Tlas{tlas})
++			after.record(t, e)
++		})
++	wantHits(t, before.read(t), rtHit{kind: rtKindTriangle, custom: 1, t: 5}, rtHit{})
++	wantHits(t, after.read(t), rtHit{}, rtHit{kind: rtKindTriangle, custom: 2, t: 5})
++	// Later submissions still trace the second build.
++	wantHits(t, after.trace(t), rtHit{}, rtHit{kind: rtKindTriangle, custom: 2, t: 5})
++}
++
++// TestRayQuery_ConfirmTriangles: a non-opaque triangle is a candidate, which
++// hits only if the shader confirms it.
++func TestRayQuery_ConfirmTriangles(t *testing.T) {
++	device := newTracingTestDevice(t)
++	entry := rtBlas(t, device, ASFlagPreferFastTrace, BlasGeometries{Triangles: []BlasTriangleGeometry{{
++		Size: &gputypes.BlasTriangleGeometrySizeDescriptor{VertexFormat: gputypes.VertexFormatFloat32x3, VertexCount: 6},
++		VertexBuffer: rtInitBuffer(t, device, f32Bytes(
++			-1, -1, 1, 1, -1, 1, 0, 1, 1,
++			-1, -1, 0, 1, -1, 0, 0, 1, 0), BufferUsageBlasInput), VertexStride: 12,
++	}}})
++	tlas := newRTTlas(t, device, 1)
++	tlas.SetInstance(0, NewTlasInstance(entry.Blas, identity3x4, 0, 0xff))
++	if err := buildAndSubmit(t, device, []BlasBuildEntry{entry}, []*Tlas{tlas}); err != nil {
++		t.Fatal(err)
++	}
++	// Only the farther triangle, primitive 1, is confirmed. The loop is
++	// bounded so that a broken query cannot hang the GPU.
++	got := newRTTracer(t, device, tlas, `
++    var seen = 0u;
++    for (var i = 0u; i < 16u && rayQueryProceed(&q); i++) {
++        let c = rayQueryGetCandidateIntersection(&q);
++        if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { seen |= 1u << c.primitive_index; }
++        if (c.primitive_index == 1u) { rayQueryConfirmIntersection(&q); }
++    }
++    candidates = seen & 2u;`, down(0, 0), down(3, 0)).trace(t)
++	wantHits(t, got, rtHit{kind: rtKindTriangle, primitive: 1, candidates: 2, t: 5}, rtHit{})
++}
++
++// TestRayQuery_GenerateAABB: a box is a candidate whose hit the shader makes.
++func TestRayQuery_GenerateAABB(t *testing.T) {
++	device := newTracingTestDevice(t)
++	entry := rtBlas(t, device, ASFlagPreferFastTrace, BlasGeometries{AABBs: []BlasAabbGeometry{{
++		Size:       &gputypes.BlasAABBGeometrySizeDescriptor{PrimitiveCount: 2},
++		Stride:     24,
++		AabbBuffer: rtInitBuffer(t, device, f32Bytes(-1, -1, -1, 1, 1, 1, 9, -1, -1, 11, 1, 1), BufferUsageBlasInput),
++	}}})
++	tlas := newRTTlas(t, device, 1)
++	tlas.SetInstance(0, NewTlasInstance(entry.Blas, identity3x4, 3, 0xff))
++	if err := buildAndSubmit(t, device, []BlasBuildEntry{entry}, []*Tlas{tlas}); err != nil {
++		t.Fatal(err)
++	}
++	// A unit sphere in the first box; the second box is refused.
++	got := newRTTracer(t, device, tlas, `
++    for (var i = 0u; i < 16u && rayQueryProceed(&q); i++) {
++        let c = rayQueryGetCandidateIntersection(&q);
++        if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
++        candidates = 1u;
++        let b = dot(ray.origin, ray.dir);
++        let d = b * b - dot(ray.origin, ray.origin) + 1.0;
++        if (c.primitive_index == 0u && d >= 0.0) { rayQueryGenerateIntersection(&q, -b - sqrt(d)); }
++    }`, down(0, 0), down(0.6, 0), down(0.9, 0.9), down(10, 0), down(5, 0)).trace(t)
++	wantHits(t, got,
++		rtHit{kind: rtKindBox, custom: 3, candidates: 1, t: 4},
++		rtHit{kind: rtKindBox, custom: 3, candidates: 1, t: 4.2},
++		rtHit{candidates: 1}, rtHit{candidates: 1}, rtHit{})
++}
++
++// TestRayQuery_Fragment traces in the fragment stage, whose acceleration
++// structure is bound and synchronized separately from the compute stage's.
++func TestRayQuery_Fragment(t *testing.T) {
++	device := newTracingTestDevice(t)
++	tri := newRTTriangle(t, device, BufferUsageBlasInput)
++	tlas := newRTTlas(t, device, 1)
++	tlas.SetInstance(0, NewTlasInstance(tri.blas, identity3x4, 0, 0xff))
++	must := func(err error) {
++		t.Helper()
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	shader, err := device.CreateShaderModule(&ShaderModuleDescriptor{WGSL: `enable wgpu_ray_query;
++@group(0) @binding(0) var acc: acceleration_structure;
++@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
++    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
++}
++@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
++    let origin = vec3<f32>(p.x / 32.0 - 1.0, 1.0 - p.y / 32.0, 5.0);
++    var q: ray_query;
++    rayQueryInitialize(&q, acc, RayDesc(0u, 0xFFu, 0.0, 100.0, origin, vec3<f32>(0.0, 0.0, -1.0)));
++    rayQueryProceed(&q);
++    let hit = rayQueryGetCommittedIntersection(&q);
++    return vec4<f32>(f32(hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE), 0.0, 0.0, 1.0);
++}`})
++	must(err)
++	t.Cleanup(shader.Release)
++	bgl, err := device.CreateBindGroupLayout(&BindGroupLayoutDescriptor{Entries: []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageFragment, AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{}}}})
++	must(err)
++	t.Cleanup(bgl.Release)
++	layout, err := device.CreatePipelineLayout(&PipelineLayoutDescriptor{BindGroupLayouts: []*BindGroupLayout{bgl}})
++	must(err)
++	t.Cleanup(layout.Release)
++	pipeline, err := device.CreateRenderPipeline(&RenderPipelineDescriptor{
++		Layout: layout,
++		Vertex: VertexState{Module: shader, EntryPoint: "vs"},
++		Fragment: &FragmentState{Module: shader, EntryPoint: "fs", Targets: []gputypes.ColorTargetState{
++			{Format: gputypes.TextureFormatRGBA8Unorm, WriteMask: gputypes.ColorWriteMaskAll}}},
++		Primitive:   gputypes.PrimitiveState{Topology: gputypes.PrimitiveTopologyTriangleList},
++		Multisample: gputypes.MultisampleState{Count: 1, Mask: 0xffffffff},
++	})
++	must(err)
++	t.Cleanup(pipeline.Release)
++	group, err := device.CreateBindGroup(&BindGroupDescriptor{Layout: bgl, Entries: []BindGroupEntry{{Binding: 0, AccelerationStructure: tlas}}})
++	must(err)
++	t.Cleanup(group.Release)
++	size := Extent3D{Width: 64, Height: 64, DepthOrArrayLayers: 1}
++	texture, err := device.CreateTexture(&TextureDescriptor{Size: size, MipLevelCount: 1, SampleCount: 1,
++		Dimension: gputypes.TextureDimension2D, Format: gputypes.TextureFormatRGBA8Unorm,
++		Usage: gputypes.TextureUsageRenderAttachment | gputypes.TextureUsageCopySrc})
++	must(err)
++	t.Cleanup(texture.Release)
++	view, err := device.CreateTextureView(texture, nil)
++	must(err)
++	t.Cleanup(view.Release)
++	readback, err := device.CreateBuffer(&BufferDescriptor{Size: 256 * 64, Usage: BufferUsageMapRead | BufferUsageCopyDst})
++	must(err)
++	t.Cleanup(readback.Release)
++
++	rtSubmit(t, device, func(e *CommandEncoder) {
++		e.BuildAccelerationStructures([]BlasBuildEntry{tri.buildEntry()}, []*Tlas{tlas})
++		pass, err := e.BeginRenderPass(&RenderPassDescriptor{ColorAttachments: []RenderPassColorAttachment{
++			{View: view, LoadOp: gputypes.LoadOpClear, StoreOp: gputypes.StoreOpStore}}})
++		must(err)
++		pass.SetPipeline(pipeline)
++		pass.SetBindGroup(0, group, nil)
++		pass.Draw(gputypes.DrawArgs{VertexCount: 3, InstanceCount: 1})
++		must(pass.End())
++		e.CopyTextureToBuffer(texture, readback, []BufferTextureCopy{{
++			BufferLayout: ImageDataLayout{BytesPerRow: 256, RowsPerImage: 64},
++			TextureBase:  ImageCopyTexture{Texture: texture},
++			Size:         size,
++		}})
++	})
++	must(readback.Map(context.Background(), MapModeRead, 0, 256*64))
++	defer func() { _ = readback.Unmap() }()
++	mapped, err := readback.MappedRange(0, 256*64)
++	must(err)
++	for _, p := range []struct {
++		x, y int
++		want byte
++	}{{32, 32, 255}, {32, 60, 255}, {4, 60, 255}, {4, 4, 0}, {60, 32, 0}} {
++		if got := mapped.Bytes()[256*p.y+4*p.x]; got != p.want {
++			t.Errorf("pixel (%d, %d): %d, want %d", p.x, p.y, got, p.want)
++		}
++	}
++}

@@ -1,0 +1,397 @@
+From 833119e09a5ebd79d308b0692bc549967a61bbdf Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:50:01 -0800
+Subject: [PATCH 2/8] feat(metal): track buffer slot kinds and map raw MSL
+ reflection
+
+---
+ internal/hal/metal/device.go          | 119 +++++++++++++++++
+ internal/hal/metal/mslmap/layout.go   |  28 +++-
+ internal/hal/metal/native_msl_test.go | 176 ++++++++++++++++++++++++++
+ 3 files changed, 320 insertions(+), 3 deletions(-)
+ create mode 100644 internal/hal/metal/native_msl_test.go
+
+diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
+index 044e5ef..527fcf6 100644
+--- a/internal/hal/metal/device.go
++++ b/internal/hal/metal/device.go
+@@ -8,6 +8,7 @@ package metal
+ import (
+ 	"fmt"
+ 	"runtime"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -28,6 +29,14 @@ const maxVertexBuffers = 31
+ // unknownError is the default error message when Metal returns a nil NSError.
+ const unknownError = "unknown error"
+ 
++// Metal constants used by the raw MSL path.
++const (
++	mtlPipelineOptionBindingInfo = 1 << 0 // MTLPipelineOptionBindingInfo
++	mtlBindingTypeBuffer         = 0      // MTLBindingTypeBuffer
++	mtlBindingTypePrimitiveAS    = 25     // MTLBindingTypePrimitiveAccelerationStructure
++	mtlBindingTypeInstanceAS     = 26     // MTLBindingTypeInstanceAccelerationStructure
++)
++
+ // maxCommandBuffers is the maximum number of uncompleted command buffers the
+ // device's command queue may have outstanding. The queue is created from an
+ // MTLCommandQueueDescriptor that sets it (the value of Rust wgpu-hal's
+@@ -1253,6 +1262,116 @@ func (d *Device) CreateComputePipeline(desc *hal.ComputePipelineDescriptor) (hal
+ 	}, nil
+ }
+ 
++// rawMSLReflection is what MTLComputePipelineReflection reports for raw MSL
++// bindings: bufferDataSize by Metal buffer slot, and the buffer and
++// acceleration-structure slots the entry point declares.
++type rawMSLReflection struct {
++	bufferDataSizes     map[uint32]uint64
++	declaredBufferSlots map[uint32]struct{}
++	declaredASSlots     map[uint32]struct{}
++}
++
++// rawMSLReflectionBindings reads MTLComputePipelineReflection's buffer and
++// acceleration-structure bindings. The reflection is autoreleased and must
++// stay inside the caller's pool. MTLComputePipelineReflection.bindings is
++// available from macOS 13 / iOS 16; older OSes get a clear error rather than
++// an unrecognized-selector abort.
++func rawMSLReflectionBindings(reflection ID) (rawMSLReflection, error) {
++	var out rawMSLReflection
++	if reflection == 0 {
++		return out, nil
++	}
++	selBindings := Sel("bindings")
++	if selBindings == 0 || !MsgSendBool(reflection, Sel("respondsToSelector:"), uintptr(selBindings)) {
++		return out, fmt.Errorf("metal: MTLComputePipelineReflection.bindings is unavailable on this OS (requires macOS 13 or iOS 16)")
++	}
++	bindings := MsgSend(reflection, selBindings)
++	if bindings == 0 {
++		return out, nil
++	}
++	count := MsgSendUint(bindings, Sel("count"))
++	for i := uint(0); i < count; i++ {
++		binding := MsgSend(bindings, Sel("objectAtIndex:"), uintptr(i))
++		if binding == 0 {
++			continue
++		}
++		typ := MsgSendUint(binding, Sel("type"))
++		switch typ {
++		case mtlBindingTypeBuffer:
++			index := uint32(MsgSendUint(binding, Sel("index")))
++			if out.bufferDataSizes == nil {
++				out.bufferDataSizes = make(map[uint32]uint64)
++			}
++			out.bufferDataSizes[index] = uint64(MsgSendUint(binding, Sel("bufferDataSize")))
++			if out.declaredBufferSlots == nil {
++				out.declaredBufferSlots = make(map[uint32]struct{})
++			}
++			out.declaredBufferSlots[index] = struct{}{}
++		case mtlBindingTypePrimitiveAS, mtlBindingTypeInstanceAS:
++			index := uint32(MsgSendUint(binding, Sel("index")))
++			if out.declaredASSlots == nil {
++				out.declaredASSlots = make(map[uint32]struct{})
++			}
++			out.declaredASSlots[index] = struct{}{}
++		}
++	}
++	return out, nil
++}
++
++// mapRawMSLReflection maps reflection sizes and declared slots to the pipeline
++// layout's (group, binding) pairs using mslmap's compute stage layout. This is
++// the same slot numbering bind groups and shader compilation use; it is the
++// single place raw MSL reflection meets public bind group numbering.
++//
++// Raw MSL entry points use fixed [[buffer(N)]] slots. The layout must therefore
++// follow the shader's slot order, including placeholder buffer entries for
++// inline setBytes slots and acceleration structure entries at their buffer
++// slots. A declared reflection buffer/AS slot that no layout entry covers is
++// rejected with an explicit mismatch error.
++func mapRawMSLReflection(stageLayout *mslmap.StageLayout, refl rawMSLReflection) (map[ir.ResourceBinding]uint64, map[ir.ResourceBinding]uint32, error) {
++	sizes := make(map[ir.ResourceBinding]uint64)
++	slots := make(map[ir.ResourceBinding]uint32)
++	if stageLayout != nil {
++		for rb, target := range stageLayout.Resources {
++			if target.Buffer == nil {
++				continue
++			}
++			slot := uint32(*target.Buffer)
++			slots[rb] = slot
++			if size, ok := refl.bufferDataSizes[slot]; ok && stageLayout.BufferKinds[slot] == mslmap.BufferSlotBinding {
++				sizes[rb] = size
++			}
++		}
++	}
++	var missing, mismatched []uint32
++	check := func(declared map[uint32]struct{}, want mslmap.BufferSlotKind) {
++		for slot := range declared {
++			got, ok := stageLayoutBufferKind(stageLayout, slot)
++			if !ok {
++				missing = append(missing, slot)
++			} else if got != want {
++				mismatched = append(mismatched, slot)
++			}
++		}
++	}
++	check(refl.declaredBufferSlots, mslmap.BufferSlotBinding)
++	check(refl.declaredASSlots, mslmap.BufferSlotAccelerationStructure)
++	if len(missing) > 0 || len(mismatched) > 0 {
++		slices.Sort(missing)
++		slices.Sort(mismatched)
++		return nil, nil, fmt.Errorf("metal: raw MSL pipeline layout does not match the shader's fixed buffer slots (uncovered slots %v, wrong-kind slots %v); add layout entries, including placeholder buffer entries for inline-byte slots and acceleration structures, in the shader's binding order", missing, mismatched)
++	}
++	return sizes, slots, nil
++}
++
++func stageLayoutBufferKind(stageLayout *mslmap.StageLayout, slot uint32) (mslmap.BufferSlotKind, bool) {
++	if stageLayout == nil {
++		return 0, false
++	}
++	kind, ok := stageLayout.BufferKinds[slot]
++	return kind, ok
++}
++
+ // getWorkgroupSize retrieves workgroup size for a compute entry point.
+ // Falls back to default {64, 1, 1} if not found.
+ func getWorkgroupSize(module *ShaderModule, entryPoint string) MTLSize {
+diff --git a/internal/hal/metal/mslmap/layout.go b/internal/hal/metal/mslmap/layout.go
+index 0d7b077..b9387d1 100644
+--- a/internal/hal/metal/mslmap/layout.go
++++ b/internal/hal/metal/mslmap/layout.go
+@@ -114,11 +114,25 @@ func GroupSlots(entries []gputypes.BindGroupLayoutEntry, stage gputypes.ShaderSt
+ 	return slots, counts
+ }
+ 
++// BufferSlotKind says what a Metal buffer-table slot holds.
++type BufferSlotKind uint8
++
++const (
++	// BufferSlotBinding is a uniform or storage buffer binding, including an
++	// inline setBytes slot represented by a placeholder buffer entry.
++	BufferSlotBinding BufferSlotKind = iota
++	// BufferSlotAccelerationStructure is an acceleration structure binding.
++	BufferSlotAccelerationStructure
++)
++
+ // StageLayout is where one shader stage finds its resources under one
+ // pipeline layout.
+ type StageLayout struct {
+ 	// Resources maps each binding visible to the stage to its slot.
+ 	Resources map[ir.ResourceBinding]msl.BindTarget
++	// BufferKinds maps each buffer-table slot visible to the stage to what
++	// occupies it.
++	BufferKinds map[uint32]BufferSlotKind
+ 	// GroupBase holds, per bind group of the pipeline layout, the first slot
+ 	// of the group in each argument table.
+ 	GroupBase []Counts
+@@ -138,9 +152,10 @@ type StageLayout struct {
+ // (per_stage_map, base_resource_indices, sizes_buffer).
+ func NewStageLayout(groups [][]gputypes.BindGroupLayoutEntry, stage gputypes.ShaderStages) (StageLayout, error) {
+ 	layout := StageLayout{
+-		Resources: make(map[ir.ResourceBinding]msl.BindTarget),
+-		GroupBase: make([]Counts, len(groups)),
+-		SizesSlot: -1,
++		Resources:   make(map[ir.ResourceBinding]msl.BindTarget),
++		BufferKinds: make(map[uint32]BufferSlotKind),
++		GroupBase:   make([]Counts, len(groups)),
++		SizesSlot:   -1,
+ 	}
+ 	var next Counts
+ 	needSizes := false
+@@ -159,6 +174,13 @@ func NewStageLayout(groups [][]gputypes.BindGroupLayoutEntry, stage gputypes.Sha
+ 			}
+ 			binding := ir.ResourceBinding{Group: uint32(group), Binding: entry.Binding}
+ 			layout.Resources[binding] = bindTarget(entry, kind, uint8(slot))
++			if kind == KindBuffer {
++				slotKind := BufferSlotBinding
++				if entry.AccelerationStructure != nil {
++					slotKind = BufferSlotAccelerationStructure
++				}
++				layout.BufferKinds[uint32(slot)] = slotKind
++			}
+ 			if IsStorageBuffer(entry) {
+ 				needSizes = true
+ 			}
+diff --git a/internal/hal/metal/native_msl_test.go b/internal/hal/metal/native_msl_test.go
+new file mode 100644
+index 0000000..86f1a73
+--- /dev/null
++++ b/internal/hal/metal/native_msl_test.go
+@@ -0,0 +1,176 @@
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++//go:build darwin && !(js && wasm)
++
++package metal
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/naga/ir"
++	"github.com/gogpu/wgpu/internal/hal/metal/mslmap"
++)
++
++func rawMSLTestStageLayout(t *testing.T, groups ...[]gputypes.BindGroupLayoutEntry) *mslmap.StageLayout {
++	t.Helper()
++	sorted := make([][]gputypes.BindGroupLayoutEntry, len(groups))
++	for i, g := range groups {
++		sorted[i] = mslmap.SortEntries(g)
++	}
++	layout, err := mslmap.NewStageLayout(sorted, gputypes.ShaderStageCompute)
++	if err != nil {
++		t.Fatalf("NewStageLayout: %v", err)
++	}
++	return &layout
++}
++
++func bufferEntry(binding uint32) gputypes.BindGroupLayoutEntry {
++	return gputypes.BindGroupLayoutEntry{
++		Binding:    binding,
++		Visibility: gputypes.ShaderStageCompute,
++		Buffer:     &gputypes.BufferBindingLayout{},
++	}
++}
++
++func asEntry(binding uint32) gputypes.BindGroupLayoutEntry {
++	return gputypes.BindGroupLayoutEntry{
++		Binding:               binding,
++		Visibility:            gputypes.ShaderStageCompute,
++		AccelerationStructure: &gputypes.AccelerationStructureBindingLayout{},
++	}
++}
++
++func TestMapRawMSLReflectionWithInlineSlotAndAS(t *testing.T) {
++	layout := rawMSLTestStageLayout(t,
++		[]gputypes.BindGroupLayoutEntry{
++			bufferEntry(0), // buffer 0
++			bufferEntry(1), // placeholder for inline setBytes slot
++			asEntry(2),     // acceleration structure
++			bufferEntry(3), // buffer after AS
++		},
++	)
++	refl := rawMSLReflection{
++		bufferDataSizes:     map[uint32]uint64{0: 16, 1: 8, 3: 64},
++		declaredBufferSlots: map[uint32]struct{}{0: {}, 1: {}, 3: {}},
++		declaredASSlots:     map[uint32]struct{}{2: {}},
++	}
++	sizes, slots, err := mapRawMSLReflection(layout, refl)
++	if err != nil {
++		t.Fatalf("mapRawMSLReflection: %v", err)
++	}
++	rb := func(group, binding uint32) ir.ResourceBinding {
++		return ir.ResourceBinding{Group: group, Binding: binding}
++	}
++	wantSlots := map[ir.ResourceBinding]uint32{
++		rb(0, 0): 0,
++		rb(0, 1): 1,
++		rb(0, 2): 2,
++		rb(0, 3): 3,
++	}
++	for k, want := range wantSlots {
++		if got, ok := slots[k]; !ok || got != want {
++			t.Errorf("slot[%v] = (%d, %v), want (%d, true)", k, got, ok, want)
++		}
++	}
++	wantSizes := map[ir.ResourceBinding]uint64{
++		rb(0, 0): 16,
++		rb(0, 1): 8,
++		rb(0, 3): 64,
++	}
++	if len(sizes) != len(wantSizes) {
++		t.Fatalf("sizes = %v, want %v", sizes, wantSizes)
++	}
++	for k, want := range wantSizes {
++		if got := sizes[k]; got != want {
++			t.Errorf("size[%v] = %d, want %d", k, got, want)
++		}
++	}
++	if _, ok := sizes[rb(0, 2)]; ok {
++		t.Error("acceleration structure slot must not have a bufferDataSize")
++	}
++}
++
++func TestMapRawMSLReflectionMissingInlineSlot(t *testing.T) {
++	// Shader declares buffer 0, inline buffer 1, AS 2, buffer 3, but the layout
++	// omits the inline placeholder. The AS shifts to slot 1 and slot 3 is
++	// uncovered; both must be reported.
++	layout := rawMSLTestStageLayout(t,
++		[]gputypes.BindGroupLayoutEntry{
++			bufferEntry(0),
++			asEntry(1),
++			bufferEntry(2),
++		},
++	)
++	refl := rawMSLReflection{
++		bufferDataSizes:     map[uint32]uint64{0: 16, 1: 8, 3: 64},
++		declaredBufferSlots: map[uint32]struct{}{0: {}, 1: {}, 3: {}},
++		declaredASSlots:     map[uint32]struct{}{2: {}},
++	}
++	_, _, err := mapRawMSLReflection(layout, refl)
++	if err == nil {
++		t.Fatal("expected mismatch error when inline placeholder is missing")
++	}
++	if !strings.Contains(err.Error(), "placeholder") || !strings.Contains(err.Error(), "uncovered") {
++		t.Errorf("error = %v, want placeholder/uncovered detail", err)
++	}
++}
++
++func TestMapRawMSLReflectionWrongKindSlot(t *testing.T) {
++	// Buffer and acceleration structure swapped in the layout: both occupy
++	// slots 0 and 1 but with the wrong kinds.
++	layout := rawMSLTestStageLayout(t,
++		[]gputypes.BindGroupLayoutEntry{
++			asEntry(0),
++			bufferEntry(1),
++		},
++	)
++	refl := rawMSLReflection{
++		bufferDataSizes:     map[uint32]uint64{0: 16, 1: 64},
++		declaredBufferSlots: map[uint32]struct{}{0: {}, 1: {}},
++		declaredASSlots:     map[uint32]struct{}{},
++	}
++	_, _, err := mapRawMSLReflection(layout, refl)
++	if err == nil {
++		t.Fatal("expected wrong-kind error")
++	}
++	if !strings.Contains(err.Error(), "wrong-kind") {
++		t.Errorf("error = %v, want wrong-kind detail", err)
++	}
++}
++
++func TestMapRawMSLReflectionMultiGroupAndEmptyLayout(t *testing.T) {
++	layout := rawMSLTestStageLayout(t,
++		[]gputypes.BindGroupLayoutEntry{
++			bufferEntry(0),
++			{Binding: 1, Visibility: gputypes.ShaderStageCompute, Sampler: &gputypes.SamplerBindingLayout{}},
++		},
++		[]gputypes.BindGroupLayoutEntry{bufferEntry(4)},
++	)
++	refl := rawMSLReflection{
++		bufferDataSizes:     map[uint32]uint64{0: 16, 1: 32},
++		declaredBufferSlots: map[uint32]struct{}{0: {}, 1: {}},
++	}
++	sizes, slots, err := mapRawMSLReflection(layout, refl)
++	if err != nil {
++		t.Fatalf("mapRawMSLReflection: %v", err)
++	}
++	if slots[ir.ResourceBinding{Group: 1, Binding: 4}] != 1 {
++		t.Errorf("group 1 binding 4 slot = %d, want 1", slots[ir.ResourceBinding{Group: 1, Binding: 4}])
++	}
++	if sizes[ir.ResourceBinding{Group: 1, Binding: 4}] != 32 {
++		t.Errorf("group 1 binding 4 size = %d, want 32", sizes[ir.ResourceBinding{Group: 1, Binding: 4}])
++	}
++
++	// A shader that declares no buffers works with a nil/empty layout.
++	if _, _, err := mapRawMSLReflection(&mslmap.StageLayout{}, rawMSLReflection{}); err != nil {
++		t.Errorf("empty reflection/layout: %v", err)
++	}
++	if _, _, err := mapRawMSLReflection(nil, rawMSLReflection{
++		declaredBufferSlots: map[uint32]struct{}{0: {}},
++	}); err == nil {
++		t.Error("nil layout with declared buffer should error")
++	}
++}
