@@ -1,0 +1,1074 @@
+From dc28dfc6fcf33be93da59f6e88bde37138bdecec Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:55:29 -0800
+Subject: [PATCH 8/8] feat(metal): expose ComputePassEncoder.SetBytes with
+ pipeline-switch reconciliation
+
+---
+ computepass_browser.go                   |   6 +
+ computepass_native.go                    |  15 +
+ computepass_rust.go                      |   6 +
+ docs/NATIVE-MSL.md                       |  16 +
+ internal/encoder/binder.go               |   7 +
+ internal/encoder/computepass_browser.go  |   4 +
+ internal/encoder/computepass_native.go   | 189 +++++++++
+ internal/encoder/computepass_rust.go     |   4 +
+ internal/encoder/native_msl_test.go      | 493 +++++++++++++++++++++--
+ tools/apigolden/testdata/api_rust.txt    |   1 +
+ tools/apigolden/testdata/api_wasm.txt    |   1 +
+ tools/apigolden/testdata/api_windows.txt |   1 +
+ 12 files changed, 699 insertions(+), 44 deletions(-)
+
+diff --git a/computepass_browser.go b/computepass_browser.go
+index d0de10e..c0b7f01 100644
+--- a/computepass_browser.go
++++ b/computepass_browser.go
+@@ -47,6 +47,12 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
+ }
+ 
++// SetBytes is a Metal raw MSL native extension. It is a no-op on the browser
++// backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	p.impl.SetBytes(binding, data)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/computepass_native.go b/computepass_native.go
+index 39e91e4..ab2a74a 100644
+--- a/computepass_native.go
++++ b/computepass_native.go
+@@ -67,6 +67,21 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
+ }
+ 
++// SetBytes binds inline bytes at a raw Metal buffer index for subsequent raw
++// MSL dispatches. It is a Metal raw MSL native extension and requires a raw MSL
++// compute pipeline; data must be 1..4096 bytes and binding below the Metal
++// buffer table size (31). The encoder copies data during the call, so the
++// caller may reuse or modify the slice afterward. Forwarding is deferred until
++// a validated dispatch flushes bind groups; bytes set after a bind group
++// override its slots, while a later SetBindGroup covering a non-inline slot
++// replaces its inline bytes. Changing pipelines clears non-inline overrides and
++// rebinds bind groups; inline-marked placeholders persist across raw-to-raw
++// switches. Native non-Metal backends record an unsupported error; Rust and
++// browser builds are no-ops because raw MSL modules are refused there.
++func (p *ComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	p.impl.SetBytes(binding, data)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/computepass_rust.go b/computepass_rust.go
+index 7b5eccc..b511123 100644
+--- a/computepass_rust.go
++++ b/computepass_rust.go
+@@ -47,6 +47,12 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 	p.impl.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
+ }
+ 
++// SetBytes is a Metal raw MSL native extension. It is a no-op on the Rust
++// backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	p.impl.SetBytes(binding, data)
++}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	return p.impl.End()
+diff --git a/docs/NATIVE-MSL.md b/docs/NATIVE-MSL.md
+index 58ee545..47fb73d 100644
+--- a/docs/NATIVE-MSL.md
++++ b/docs/NATIVE-MSL.md
+@@ -64,3 +64,19 @@ feed late-sized buffer validation by `(group, binding)`.
+   Metal `dispatchThreadgroups:threadsPerThreadgroup:` with the same validation.
+ - Plain `Dispatch` and `DispatchIndirect` record an error on a raw MSL pipeline.
+   Native dispatches do not add a `memoryBarrierWithScope:` after each dispatch.
++- `SetBytes(binding uint32, data []byte)` binds inline `1..4096` bytes at a Metal
++  buffer slot below 31 for raw MSL pipelines. The encoder copies `data` at call
++  time and defers forwarding until a validated dispatch flushes bind groups
++  (no HAL/TLAS mutation on failed or absent dispatch). A later `SetBindGroup`
++  covering a non-inline slot replaces its inline bytes. Switching pipelines
++  clears HAL inline state and marks bind groups stale; inline-marked
++  placeholders persist across raw-to-raw switches, while non-inline overrides
++  are dropped. Native non-Metal backends record an error; Rust and browser
++  builds are no-ops.
++
++## Performance notes
++
++- Raw MSL compiles once per module; reflection and thread limits are queried
++  once per pipeline; unchanged inline bytes are not re-emitted per dispatch.
++- `#541`'s device-wide AS fence and per-submission `MTLResidencySet` remain
++  unchanged and must be measured in native A/B benchmarks.
+diff --git a/internal/encoder/binder.go b/internal/encoder/binder.go
+index 6f8c51a..dc5b310 100644
+--- a/internal/encoder/binder.go
++++ b/internal/encoder/binder.go
+@@ -148,6 +148,13 @@ func (b *Binder) updateRebindStart(index uint32) {
+ 	}
+ }
+ 
++// markAllDirty makes every valid bind group slot stale so the next Flush
++// re-emits its backend bindings (used when inline bytes are cleared on a
++// pipeline switch and buffers must replace encoded setBytes state).
++func (b *Binder) markAllDirty() {
++	b.rebindStart = 0
++}
++
+ // SetGroup records the bind group set at index with a copy of its dynamic
+ // offsets. The backend gets it at the next Flush. Matches Rust wgpu-core's
+ // Binder::assign_group.
+diff --git a/internal/encoder/computepass_browser.go b/internal/encoder/computepass_browser.go
+index 46aaf1c..cc2376c 100644
+--- a/internal/encoder/computepass_browser.go
++++ b/internal/encoder/computepass_browser.go
+@@ -57,6 +57,10 @@ func (p *ComputePassEncoder) DispatchThreads([3]uint32, [3]uint32) {}
+ // the browser backend because raw MSL modules are refused there.
+ func (p *ComputePassEncoder) DispatchThreadgroups([3]uint32, [3]uint32) {}
+ 
++// SetBytes is a Metal raw MSL native extension. It is a no-op on the browser
++// backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) SetBytes(uint32, []byte) {}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	if p.released {
+diff --git a/internal/encoder/computepass_native.go b/internal/encoder/computepass_native.go
+index 00eeb6d..d97b9ec 100644
+--- a/internal/encoder/computepass_native.go
++++ b/internal/encoder/computepass_native.go
+@@ -5,6 +5,7 @@ package encoder
+ import (
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 
+ 	"github.com/gogpu/gputypes"
+ 	"github.com/gogpu/wgpu/internal/core"
+@@ -43,6 +44,13 @@ type ComputePassEncoder struct {
+ 	// offsets, validates them at dispatch time and binds them to the backend
+ 	// before each dispatch, matching Rust wgpu-core's Binder.
+ 	binder Binder
++	// inlineBytes holds active raw MSL inline overrides keyed by Metal buffer
++	// slot, and inlineDirty marks overrides not yet forwarded to the HAL pass.
++	// SetBytes copies the caller's slice at call time; forwarding happens after
++	// bind groups are flushed at dispatch so no HAL state is touched before
++	// validation and call order between SetBindGroup and SetBytes is preserved.
++	inlineBytes map[uint32][]byte
++	inlineDirty map[uint32]struct{}
+ }
+ 
+ // NewComputePassEncoder builds the pass encoder BeginComputePass describes.
+@@ -70,6 +78,9 @@ func (p *ComputePassEncoder) SetPipeline(pl *pipeline.ComputePipeline) {
+ 		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.SetPipeline: pipeline is nil"))
+ 		return
+ 	}
++	if prev := p.currentPipeline; prev != nil && prev != pl && len(p.inlineBytes) > 0 {
++		p.switchPipelineInline(pl)
++	}
+ 	p.pipelineSet = true
+ 	p.currentPipeline = pl
+ 	// A zero-value pipeline has no implementation: the reads below are
+@@ -96,6 +107,7 @@ func (p *ComputePassEncoder) SetBindGroup(index uint32, group *resource.BindGrou
+ 		p.encoder.SetError(err)
+ 		return
+ 	}
++	p.clearInlineForBindGroup(index, group)
+ 	p.binder.SetGroup(index, group, offsets)
+ 	p.trackRef(group.Ref())
+ 	// Clone individual buffer ResourceRefs to keep them alive until GPU completes.
+@@ -124,6 +136,133 @@ func (p *ComputePassEncoder) flushBindGroups() {
+ 	}
+ }
+ 
++// clearInlineSlot removes an active inline override at a Metal buffer slot.
++func (p *ComputePassEncoder) clearInlineSlot(slot uint32) {
++	delete(p.inlineBytes, slot)
++	delete(p.inlineDirty, slot)
++}
++
++// clearInlineForBindGroup removes inline overrides at slots a BindGroup
++// logically covers, so a bind group called after SetBytes wins. Inline-marked
++// placeholder bindings are never bound by a bind group and stay overridden.
++func (p *ComputePassEncoder) clearInlineForBindGroup(index uint32, group *resource.BindGroup) {
++	if len(p.inlineBytes) == 0 || p.currentPipeline == nil || group == nil {
++		return
++	}
++	native, ok := p.currentPipeline.HAL().(hal.ComputePipelineNative)
++	if !ok || !native.NativeMSL() {
++		return
++	}
++	layout := group.Layout()
++	if layout == nil {
++		return
++	}
++	for _, entry := range layout.Entries() {
++		if entry.Visibility&gputypes.ShaderStageCompute == 0 {
++			continue
++		}
++		if entry.Buffer == nil && entry.AccelerationStructure == nil {
++			continue
++		}
++		if layout.IsInlineBinding(entry.Binding) {
++			continue
++		}
++		if slot, ok := native.MetalBufferSlot(index, entry.Binding); ok {
++			p.clearInlineSlot(slot)
++		}
++	}
++}
++
++// inlinePlaceholderSlots returns the Metal buffer slots of inline-marked
++// placeholder bindings in a raw MSL pipeline's layout.
++func (p *ComputePassEncoder) inlinePlaceholderSlots(pl *pipeline.ComputePipeline) map[uint32]bool {
++	slots := make(map[uint32]bool)
++	if pl == nil {
++		return slots
++	}
++	native, ok := pl.HAL().(hal.ComputePipelineNative)
++	if !ok || !native.NativeMSL() {
++		return slots
++	}
++	for groupIdx, bgl := range pl.BindGroupLayouts() {
++		if bgl == nil {
++			continue
++		}
++		for _, binding := range bgl.InlineBindings() {
++			if slot, ok := native.MetalBufferSlot(uint32(groupIdx), binding); ok {
++				slots[slot] = true
++			}
++		}
++	}
++	return slots
++}
++
++// switchPipelineInline reconciles active inline overrides with a pipeline
++// switch. Overrides at Metal buffer slots the next raw MSL pipeline marks
++// inline are carried and re-encoded at the next dispatch (Metal's encoded
++// setBytes state at that slot would otherwise leak without being re-emitted).
++// All other overrides (a slot the next pipeline binds from a bind group, and
++// everything when leaving raw MSL) are cleared, the HAL inline state is reset,
++// and every bind group is marked stale so the next dispatch rebinds its buffers
++// over any setBytes state already encoded in the command encoder.
++func (p *ComputePassEncoder) switchPipelineInline(next *pipeline.ComputePipeline) {
++	nextMarkers := p.inlinePlaceholderSlots(next)
++	var keep map[uint32][]byte
++	for slot, data := range p.inlineBytes {
++		if nextMarkers[slot] {
++			if keep == nil {
++				keep = make(map[uint32][]byte)
++			}
++			keep[slot] = data
++		}
++	}
++	p.inlineBytes = nil
++	p.inlineDirty = nil
++	if raw := p.core.RawPass(); raw != nil {
++		if native, ok := raw.(hal.ComputePassNative); ok {
++			native.ClearInlineBytes()
++		}
++	}
++	p.binder.markAllDirty()
++	if len(keep) > 0 {
++		p.inlineBytes = keep
++		p.inlineDirty = make(map[uint32]struct{}, len(keep))
++		for slot := range keep {
++			p.inlineDirty[slot] = struct{}{}
++		}
++	}
++}
++
++// applyInlineBytes forwards dirty inline overrides to the HAL pass after bind
++// groups are flushed and before a native dispatch encodes them.
++func (p *ComputePassEncoder) applyInlineBytes() {
++	if len(p.inlineDirty) == 0 {
++		return
++	}
++	raw := p.core.RawPass()
++	if raw == nil {
++		return
++	}
++	if _, ok := raw.(hal.ComputePassNative); !ok {
++		return
++	}
++	slots := make([]uint32, 0, len(p.inlineDirty))
++	for slot := range p.inlineDirty {
++		slots = append(slots, slot)
++	}
++	slices.Sort(slots)
++	for _, slot := range slots {
++		data := p.inlineBytes[slot]
++		if len(data) == 0 {
++			continue
++		}
++		p.core.SetBytes(slot, data)
++	}
++	for _, slot := range slots {
++		delete(p.inlineDirty, slot)
++	}
++}
++
+ // validateDispatchState checks that a pipeline has been set and all bind groups
+ // are compatible before a dispatch call.
+ // Returns true if validation passes, false if an error was recorded.
+@@ -246,6 +385,8 @@ func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]u
+ 	}
+ 	limit := uint64(p.core.Device().Limits.MaxComputeWorkgroupsPerDimension)
+ 	for dim := 0; dim < 3; dim++ {
++		// uint64 ceil division avoids overflow: threads and threadgroup are
++		// both uint32, so their sum fits comfortably in uint64.
+ 		count := (uint64(threads[dim]) + uint64(threadsPerThreadgroup[dim]) - 1) / uint64(threadsPerThreadgroup[dim])
+ 		if count > limit {
+ 			p.encoder.SetError(fmt.Errorf(
+@@ -256,10 +397,16 @@ func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]u
+ 			return
+ 		}
+ 	}
++	if err := validateRawMSLInlineBytes(method, p.currentPipeline, p.inlineBytes); err != nil {
++		p.encoder.SetError(err)
++		return
++	}
+ 	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
+ 		return
+ 	}
++	p.inlineDirty = redirtyInlineOnRebind(p.binder.RebindStart(), p.inlineBytes, p.inlineDirty)
+ 	p.flushBindGroups()
++	p.applyInlineBytes()
+ 	p.core.DispatchThreads(threads, threadsPerThreadgroup)
+ }
+ 
+@@ -285,13 +432,55 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 	if !p.validateNativeThreadgroup(method, threadsPerThreadgroup) {
+ 		return
+ 	}
++	if err := validateRawMSLInlineBytes(method, p.currentPipeline, p.inlineBytes); err != nil {
++		p.encoder.SetError(err)
++		return
++	}
+ 	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
+ 		return
+ 	}
++	p.inlineDirty = redirtyInlineOnRebind(p.binder.RebindStart(), p.inlineBytes, p.inlineDirty)
+ 	p.flushBindGroups()
++	p.applyInlineBytes()
+ 	p.core.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)
+ }
+ 
++// SetBytes binds inline bytes at a Metal buffer index for subsequent raw MSL
++// dispatches. It requires a raw MSL pipeline and a backend with the native
++// compute pass capability. It copies data at call time and defers forwarding to
++// the HAL pass until a validated dispatch has flushed bind groups; it does not
++// flush bind groups or touch HAL state itself. A later SetBindGroup covering a
++// slot replaces its inline bytes, and SetPipeline reconciles active overrides as
++// described on switchPipelineInline.
++func (p *ComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	const method = "SetBytes"
++	if !p.validateNativePass(method) {
++		return
++	}
++	if len(data) == 0 {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: data is empty", method))
++		return
++	}
++	if len(data) > hal.MaxSetBytesLength {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: %d bytes exceeds inline limit %d",
++			method, len(data), hal.MaxSetBytesLength))
++		return
++	}
++	if binding >= hal.MaxNativeBufferBindings {
++		p.encoder.SetError(fmt.Errorf("wgpu: ComputePass.%s: binding %d exceeds Metal buffer table (%d)",
++			method, binding, hal.MaxNativeBufferBindings))
++		return
++	}
++	buf := make([]byte, len(data))
++	copy(buf, data)
++	if p.inlineBytes == nil {
++		p.inlineBytes = make(map[uint32][]byte)
++		p.inlineDirty = make(map[uint32]struct{})
++	}
++	p.inlineBytes[binding] = buf
++	p.inlineDirty[binding] = struct{}{}
++}
++
+ // Dispatch dispatches compute work.
+ func (p *ComputePassEncoder) Dispatch(x, y, z uint32) {
+ 	if !p.validateDispatchState("Dispatch") {
+diff --git a/internal/encoder/computepass_rust.go b/internal/encoder/computepass_rust.go
+index a4e5f9e..8fe2c76 100644
+--- a/internal/encoder/computepass_rust.go
++++ b/internal/encoder/computepass_rust.go
+@@ -60,6 +60,10 @@ func (p *ComputePassEncoder) DispatchThreads([3]uint32, [3]uint32) {}
+ // the Rust backend because raw MSL modules are refused there.
+ func (p *ComputePassEncoder) DispatchThreadgroups([3]uint32, [3]uint32) {}
+ 
++// SetBytes is a Metal raw MSL native extension. It is a no-op on the Rust
++// backend because raw MSL modules are refused there.
++func (p *ComputePassEncoder) SetBytes(uint32, []byte) {}
++
+ // End ends the compute pass.
+ func (p *ComputePassEncoder) End() error {
+ 	if p.released {
+diff --git a/internal/encoder/native_msl_test.go b/internal/encoder/native_msl_test.go
+index 4424a88..91d9e26 100644
+--- a/internal/encoder/native_msl_test.go
++++ b/internal/encoder/native_msl_test.go
+@@ -6,6 +6,7 @@
+ package encoder
+ 
+ import (
++	"bytes"
+ 	"errors"
+ 	"testing"
+ 
+@@ -13,32 +14,47 @@ import (
+ 	"github.com/gogpu/wgpu/internal/core"
+ 	"github.com/gogpu/wgpu/internal/hal"
+ 	"github.com/gogpu/wgpu/internal/pipeline"
++	"github.com/gogpu/wgpu/internal/resource"
+ )
+ 
++// nativePassCall records one raw MSL compute command in call order.
+ type nativePassCall struct {
+-	kind string
+-	a, b [3]uint32
++	kind    string
++	a, b    [3]uint32
++	binding uint32
++	data    []byte
+ }
+ 
++// recordingNativePass is a HAL compute pass implementing ComputePassNative.
+ type recordingNativePass struct {
+ 	hal.ComputePassEncoder
+ 	calls []nativePassCall
+ }
+ 
+-func (p *recordingNativePass) End()                                         {}
+-func (p *recordingNativePass) SetPipeline(hal.ComputePipeline)              {}
+-func (p *recordingNativePass) SetBindGroup(uint32, hal.BindGroup, []uint32) {}
+-func (p *recordingNativePass) Dispatch(uint32, uint32, uint32)              {}
+-func (p *recordingNativePass) DispatchIndirect(hal.Buffer, uint64)          {}
++func (p *recordingNativePass) End()                            {}
++func (p *recordingNativePass) SetPipeline(hal.ComputePipeline) {}
++func (p *recordingNativePass) SetBindGroup(index uint32, _ hal.BindGroup, _ []uint32) {
++	p.calls = append(p.calls, nativePassCall{kind: "bindgroup", binding: index})
++}
++func (p *recordingNativePass) Dispatch(x, y, z uint32) {
++	p.calls = append(p.calls, nativePassCall{kind: "dispatch", a: [3]uint32{x, y, z}})
++}
++func (p *recordingNativePass) DispatchIndirect(hal.Buffer, uint64) {}
++func (p *recordingNativePass) ClearInlineBytes() {
++	p.calls = append(p.calls, nativePassCall{kind: "clearinline"})
++}
+ func (p *recordingNativePass) DispatchThreads(threads, tg [3]uint32) {
+ 	p.calls = append(p.calls, nativePassCall{kind: "threads", a: threads, b: tg})
+ }
+ func (p *recordingNativePass) DispatchThreadgroups(groups, tg [3]uint32) {
+ 	p.calls = append(p.calls, nativePassCall{kind: "threadgroups", a: groups, b: tg})
+ }
+-func (p *recordingNativePass) SetBytes(uint32, []byte) {}
+-func (p *recordingNativePass) ClearInlineBytes()       {}
++func (p *recordingNativePass) SetBytes(binding uint32, data []byte) {
++	cp := append([]byte(nil), data...)
++	p.calls = append(p.calls, nativePassCall{kind: "setbytes", binding: binding, data: cp})
++}
+ 
++// plainHALPass is a HAL compute pass without the ComputePassNative capability.
+ type plainHALPass struct {
+ 	hal.ComputePassEncoder
+ }
+@@ -67,28 +83,41 @@ func (d nativeTestHALDevice) CreateCommandEncoder(*hal.CommandEncoderDescriptor)
+ 	return d.enc, nil
+ }
+ 
++// CreateShaderModule fails so core's indirect-dispatch validation disables
++// itself, as in the device-domain test double.
+ func (d nativeTestHALDevice) CreateShaderModule(*hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
+ 	return nil, errors.New("encoder test device: no shader modules")
+ }
+ 
++// mockNativePipeline implements hal.ComputePipeline and
++// hal.ComputePipelineNative for encoder tests.
+ type mockNativePipeline struct {
+ 	hal.ComputePipeline
+ 	native bool
+ 	max    uint32
+ }
+ 
+-func (p *mockNativePipeline) Destroy()                                          {}
+-func (p *mockNativePipeline) NativeMSL() bool                                   { return p.native }
+-func (p *mockNativePipeline) BufferDataSize(group, binding uint32) (uint64, bool) { return 0, false }
++func (p *mockNativePipeline) Destroy()        {}
++func (p *mockNativePipeline) NativeMSL() bool { return p.native }
++func (p *mockNativePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	return 0, false
++}
+ func (p *mockNativePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	if group != 0 {
++		return 0, false
++	}
+ 	return binding, true
+ }
+-func (p *mockNativePipeline) ThreadExecutionWidth() (uint32, bool)          { return 32, p.native }
+-func (p *mockNativePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return p.max, p.native }
++func (p *mockNativePipeline) ThreadExecutionWidth() (uint32, bool) { return 32, p.native }
++func (p *mockNativePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) {
++	return p.max, p.native
++}
+ 
+-func newNativeComputePassFixture(t *testing.T, raw hal.ComputePassEncoder, native bool) (*ComputePassEncoder, *CommandEncoder) {
++func newNativeComputePassNoPipeline(t *testing.T, raw hal.ComputePassEncoder) (*ComputePassEncoder, *CommandEncoder) {
+ 	t.Helper()
+-	halDev := nativeTestHALDevice{enc: nativeTestHALCommandEncoder{pass: raw}}
++	halDev := nativeTestHALDevice{
++		enc: nativeTestHALCommandEncoder{pass: raw},
++	}
+ 	limits := gputypes.DefaultLimits()
+ 	limits.MaxComputeWorkgroupSizeX = 256
+ 	limits.MaxComputeWorkgroupSizeY = 256
+@@ -106,57 +135,124 @@ func newNativeComputePassFixture(t *testing.T, raw hal.ComputePassEncoder, nativ
+ 	if err != nil {
+ 		t.Fatalf("BeginComputePass: %v", err)
+ 	}
+-	pass := NewComputePassEncoder(start, userEnc)
++	return NewComputePassEncoder(start, userEnc), userEnc
++}
++
++func newNativeComputePassFixture(t *testing.T, raw hal.ComputePassEncoder, native bool) (*ComputePassEncoder, *CommandEncoder, *pipeline.ComputePipeline) {
++	t.Helper()
++	pass, userEnc := newNativeComputePassNoPipeline(t, raw)
+ 	pl := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
+ 		HAL: &mockNativePipeline{native: native, max: 1024},
+ 	})
+ 	pass.SetPipeline(pl)
+-	return pass, userEnc
++	return pass, userEnc, pl
++}
++
++type mockHALBindGroup struct{}
++
++func (*mockHALBindGroup) Destroy() {}
++
++func newMockPipelineWithLayout(layout *resource.BindGroupLayout, native bool) *pipeline.ComputePipeline {
++	return pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
++		HAL:              &mockNativePipeline{native: native, max: 1024},
++		BindGroupCount:   1,
++		BindGroupLayouts: []*resource.BindGroupLayout{layout},
++	})
+ }
+ 
+-func TestNativeComputeDispatchThreadsAndThreadgroups(t *testing.T) {
++func assertCallKinds(t *testing.T, raw *recordingNativePass, want ...string) {
++	t.Helper()
++	if len(raw.calls) != len(want) {
++		t.Fatalf("HAL calls = %+v, want kinds %v", raw.calls, want)
++	}
++	for i, w := range want {
++		if raw.calls[i].kind != w {
++			t.Errorf("call %d kind = %q, want %q (all: %+v)", i, raw.calls[i].kind, w, raw.calls)
++		}
++	}
++}
++
++func TestNativeComputeSetBytesAndDispatch(t *testing.T) {
+ 	raw := &recordingNativePass{}
+-	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass, enc, _ := newNativeComputePassFixture(t, raw, true)
+ 
++	bytes1 := []byte{1, 2, 3, 4}
++	pass.SetBytes(22, bytes1)
++	bytes1[0] = 99 // the core copies at call time; mutation must not reach the HAL
+ 	pass.DispatchThreads([3]uint32{1920, 1080, 1}, [3]uint32{32, 32, 1})
+ 	pass.DispatchThreadgroups([3]uint32{4, 1, 1}, [3]uint32{64, 1, 1})
+ 	if err := enc.Core().Error(); err != nil {
+ 		t.Fatalf("unexpected encoder error: %v", err)
+ 	}
+-	if len(raw.calls) != 2 {
+-		t.Fatalf("got %d HAL calls, want 2: %+v", len(raw.calls), raw.calls)
++	if len(raw.calls) != 3 {
++		t.Fatalf("got %d HAL calls, want 3: %+v", len(raw.calls), raw.calls)
++	}
++	if raw.calls[0].kind != "setbytes" || raw.calls[0].binding != 22 {
++		t.Errorf("call 0 = %+v, want setbytes at 22", raw.calls[0])
++	}
++	if !bytes.Equal(raw.calls[0].data, []byte{1, 2, 3, 4}) {
++		t.Errorf("SetBytes data = %v, want caller-call-time copy [1 2 3 4]", raw.calls[0].data)
+ 	}
+-	if raw.calls[0].kind != "threads" || raw.calls[0].a != [3]uint32{1920, 1080, 1} || raw.calls[0].b != [3]uint32{32, 32, 1} {
+-		t.Errorf("call 0 = %+v", raw.calls[0])
++	if raw.calls[1].kind != "threads" || raw.calls[1].a != [3]uint32{1920, 1080, 1} || raw.calls[1].b != [3]uint32{32, 32, 1} {
++		t.Errorf("call 1 = %+v, want exact threads dispatch", raw.calls[1])
+ 	}
+-	if raw.calls[1].kind != "threadgroups" || raw.calls[1].a != [3]uint32{4, 1, 1} || raw.calls[1].b != [3]uint32{64, 1, 1} {
+-		t.Errorf("call 1 = %+v", raw.calls[1])
++	if raw.calls[2].kind != "threadgroups" || raw.calls[2].a != [3]uint32{4, 1, 1} || raw.calls[2].b != [3]uint32{64, 1, 1} {
++		t.Errorf("call 2 = %+v, want explicit threadgroups dispatch", raw.calls[2])
+ 	}
+ }
+ 
+-func TestNativeComputeDispatchValidationErrors(t *testing.T) {
++func TestNativeComputeSetBytesReplacesAndPersists(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc, _ := newNativeComputePassFixture(t, raw, true)
++
++	pass.SetBytes(20, []byte{1, 1, 1, 1})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	pass.SetBytes(20, []byte{2, 2, 2, 2})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	if len(raw.calls) != 4 {
++		t.Fatalf("got %d calls, want 4", len(raw.calls))
++	}
++	if raw.calls[0].kind != "setbytes" || !bytes.Equal(raw.calls[0].data, []byte{1, 1, 1, 1}) {
++		t.Errorf("first bytes = %+v", raw.calls[0])
++	}
++	if raw.calls[2].kind != "setbytes" || !bytes.Equal(raw.calls[2].data, []byte{2, 2, 2, 2}) {
++		t.Errorf("replacement bytes = %+v", raw.calls[2])
++	}
++}
++
++func TestNativeComputeValidationErrors(t *testing.T) {
++	long := make([]byte, hal.MaxSetBytesLength+1)
+ 	tests := []struct {
+ 		name string
+ 		do   func(p *ComputePassEncoder)
+ 	}{
++		{"empty SetBytes", func(p *ComputePassEncoder) { p.SetBytes(1, nil) }},
++		{"oversized SetBytes", func(p *ComputePassEncoder) { p.SetBytes(1, long) }},
++		{"binding out of table", func(p *ComputePassEncoder) { p.SetBytes(hal.MaxNativeBufferBindings, []byte{1}) }},
+ 		{"zero thread grid", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{0, 1, 1}, [3]uint32{32, 1, 1}) }},
+ 		{"zero threadgroup", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{0, 1, 1}) }},
+-		{"threadgroup X over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{257, 1, 1}, [3]uint32{257, 1, 1}) }},
+-		{"threadgroup Y over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{1, 257, 1}, [3]uint32{1, 257, 1}) }},
+-		{"threadgroup Z over device limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{1, 1, 65}) }},
++		{"threadgroup X over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{257, 1, 1}, [3]uint32{257, 1, 1}) }},
++		{"threadgroup Y over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{1, 257, 1}, [3]uint32{1, 257, 1}) }},
++		{"threadgroup Z over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{1, 1, 65}) }},
+ 		{"threadgroup product over device limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 64, 1}) }},
+ 		{"implied threadgroup count over limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{65536, 1, 1}, [3]uint32{1, 1, 1}) }},
+-		{"implied ceil count over limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{65535*32 + 1, 1, 1}, [3]uint32{32, 1, 1}) }},
+-		{"implied count near uint32 max", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{^uint32(0), 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"implied ceil threadgroup count over limit", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{65535*32 + 1, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"implied threadgroup count near uint32 max", func(p *ComputePassEncoder) { p.DispatchThreads([3]uint32{^uint32(0), 1, 1}, [3]uint32{32, 1, 1}) }},
+ 		{"zero threadgroup count", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{0, 1, 1}, [3]uint32{32, 1, 1}) }},
+-		{"threadgroup count over limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{65536, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"threadgroup count over device limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{65536, 1, 1}, [3]uint32{32, 1, 1}) }},
++		{"threadgroups shape X over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{257, 1, 1}) }},
++		{"threadgroups shape Y over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{1, 257, 1}) }},
++		{"threadgroups shape Z over device dimension limit", func(p *ComputePassEncoder) { p.DispatchThreadgroups([3]uint32{1, 1, 1}, [3]uint32{1, 1, 65}) }},
+ 		{"plain Dispatch on raw MSL", func(p *ComputePassEncoder) { p.Dispatch(1, 1, 1) }},
+ 		{"plain DispatchIndirect on raw MSL", func(p *ComputePassEncoder) { p.DispatchIndirect(nil, 0) }},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			raw := &recordingNativePass{}
+-			pass, enc := newNativeComputePassFixture(t, raw, true)
++			pass, enc, _ := newNativeComputePassFixture(t, raw, true)
+ 			tt.do(pass)
+ 			if enc.Core().Error() == nil {
+ 				t.Fatal("expected a deferred encoder error")
+@@ -165,9 +261,277 @@ func TestNativeComputeDispatchValidationErrors(t *testing.T) {
+ 	}
+ }
+ 
++func TestNativeComputePipelineSwitchClearsInlineAndRebinds(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	layout := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}})
++	group := resource.NewBindGroup(&resource.BindGroupInit{Layout: layout, HAL: &mockHALBindGroup{}})
++	rawP1 := newMockPipelineWithLayout(layout, true)
++	nonRawP2 := newMockPipelineWithLayout(layout, false)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, group, nil)
++	pass.SetBytes(0, []byte{1, 2, 3, 4})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	// rawP1 + SetBytes -> compatible non-raw P2 -> Dispatch must clear inline
++	// bytes and rebind the bind group buffer over the encoded setBytes slot.
++	pass.SetPipeline(nonRawP2)
++	pass.Dispatch(1, 1, 1)
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	assertCallKinds(t, raw, "bindgroup", "setbytes", "threads", "clearinline", "bindgroup", "dispatch")
++}
++
++func TestNativeComputePipelineSwitchKeepsInlinePlaceholderOnly(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	entries := []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform}},
++		{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform}},
++	}
++	layout := resource.NewBindGroupLayout(nil, nil, entries)
++	layout.SetInlineBindings([]uint32{1})
++	group := resource.NewBindGroup(&resource.BindGroupInit{Layout: layout, HAL: &mockHALBindGroup{}})
++	rawP1 := newMockPipelineWithLayout(layout, true)
++	rawP2 := newMockPipelineWithLayout(layout, true)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, group, nil)
++	pass.SetBytes(1, []byte{5, 6, 7, 8})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	pass.SetPipeline(rawP2)
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	// The inline-marked placeholder slot persists across raw-to-raw switch and
++	// is re-encoded after the cleared inline state; bind groups are rebound.
++	assertCallKinds(t, raw,
++		"bindgroup", "setbytes", "threads",
++		"clearinline", "bindgroup", "setbytes", "threads")
++}
++
++func TestNativeComputePipelineSwitchCarriesInlineToInlineSlot(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	entries := []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}}
++	normalLayout := resource.NewBindGroupLayout(nil, nil, entries)
++	inlineLayout := resource.NewBindGroupLayout(nil, nil, entries)
++	inlineLayout.SetInlineBindings([]uint32{0})
++	normalGroup := resource.NewBindGroup(&resource.BindGroupInit{Layout: normalLayout, HAL: &mockHALBindGroup{}})
++	inlineGroup := resource.NewBindGroup(&resource.BindGroupInit{Layout: inlineLayout, HAL: &mockHALBindGroup{}})
++	rawP1 := newMockPipelineWithLayout(normalLayout, true)
++	rawP2 := newMockPipelineWithLayout(inlineLayout, true)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, normalGroup, nil)
++	pass.SetBytes(0, []byte{5, 6, 7, 8})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	// rawP2 uses slot 0 as an inline placeholder: the explicit SetBytes at that
++	// Metal buffer index carries over and is re-encoded after the bind group
++	// rebind instead of leaving old encoded bytes behind.
++	pass.SetPipeline(rawP2)
++	pass.SetBindGroup(0, inlineGroup, nil)
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	assertCallKinds(t, raw,
++		"bindgroup", "setbytes", "threads",
++		"clearinline", "bindgroup", "setbytes", "threads")
++	if got := raw.calls[len(raw.calls)-2]; !bytes.Equal(got.data, []byte{5, 6, 7, 8}) {
++		t.Errorf("re-encoded inline bytes = %v, want [5 6 7 8]", got.data)
++	}
++}
++
++func TestNativeComputePipelineSwitchDropsInlineForBoundSlot(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	entries := []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}}
++	inlineLayout := resource.NewBindGroupLayout(nil, nil, entries)
++	inlineLayout.SetInlineBindings([]uint32{0})
++	normalLayout := resource.NewBindGroupLayout(nil, nil, entries)
++	oldGroup := resource.NewBindGroup(&resource.BindGroupInit{Layout: inlineLayout, HAL: &mockHALBindGroup{}})
++	newGroup := resource.NewBindGroup(&resource.BindGroupInit{Layout: normalLayout, HAL: &mockHALBindGroup{}})
++	rawP1 := newMockPipelineWithLayout(inlineLayout, true)
++	rawP2 := newMockPipelineWithLayout(normalLayout, true)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, oldGroup, nil)
++	pass.SetBytes(0, []byte{5, 6, 7, 8})
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	// rawP2 uses slot 0 as a bind-group buffer, not an inline placeholder, so
++	// the old inline bytes must be dropped and the new bind group bound over
++	// the encoded setBytes state.
++	pass.SetPipeline(rawP2)
++	pass.SetBindGroup(0, newGroup, nil)
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	assertCallKinds(t, raw,
++		"bindgroup", "setbytes", "threads",
++		"clearinline", "bindgroup", "threads")
++}
++
++func TestNativeComputeFailedDispatchLeavesTlasBindGroupUntouched(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	layout := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}})
++	group := resource.NewBindGroup(&resource.BindGroupInit{
++		Layout:      layout,
++		HAL:         &mockHALBindGroup{},
++		BoundTlases: []*core.Tlas{{}},
++	})
++	rawP1 := newMockPipelineWithLayout(layout, true)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, group, nil)
++	pass.SetBytes(0, []byte{1, 2, 3, 4})
++	if len(raw.calls) != 0 || enc.Core().TlasUseCount() != 0 {
++		t.Fatalf("pending bind group/inline state touched HAL before dispatch: calls=%+v tlasUses=%d",
++			raw.calls, enc.Core().TlasUseCount())
++	}
++	pass.DispatchThreads([3]uint32{0, 1, 1}, [3]uint32{64, 1, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("zero grid dispatch should record an error")
++	}
++	if len(raw.calls) != 0 {
++		t.Fatalf("failed dispatch flushed bind groups or inline bytes: %+v", raw.calls)
++	}
++	if got := enc.Core().TlasUseCount(); got != 0 {
++		t.Fatalf("failed dispatch recorded %d TLAS use(s), want 0", got)
++	}
++}
++
++func TestNativeComputeFailedDispatchPreservesRebindState(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	uniformEntries := []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}}
++	storageEntries := []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeStorage},
++	}}
++	expected := resource.NewBindGroupLayout(nil, nil, uniformEntries)
++	storage := resource.NewBindGroupLayout(nil, nil, storageEntries)
++	incompatible := resource.NewBindGroup(&resource.BindGroupInit{
++		Layout:      storage,
++		HAL:         &mockHALBindGroup{},
++		BoundTlases: []*core.Tlas{{}},
++	})
++	good := resource.NewBindGroup(&resource.BindGroupInit{Layout: expected, HAL: &mockHALBindGroup{}})
++	pl := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
++		HAL:              &mockNativePipeline{native: true, max: 1024},
++		BindGroupCount:   2,
++		BindGroupLayouts: []*resource.BindGroupLayout{expected, expected},
++	})
++
++	pass.SetPipeline(pl)
++	pass.SetBindGroup(0, incompatible, nil)
++	pass.SetBindGroup(1, good, nil)
++	pass.SetBytes(0, []byte{1, 2, 3, 4})
++	if got := pass.binder.RebindStart(); got != 0 {
++		t.Fatalf("rebindStart before failed dispatch = %d, want 0", got)
++	}
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("incompatible bind group dispatch should record an error")
++	}
++	if len(raw.calls) != 0 {
++		t.Fatalf("failed dispatch flushed bind groups or inline bytes: %+v", raw.calls)
++	}
++	if got := enc.Core().TlasUseCount(); got != 0 {
++		t.Fatalf("failed dispatch recorded %d TLAS use(s), want 0", got)
++	}
++	if got := pass.binder.RebindStart(); got != 0 {
++		t.Fatalf("failed dispatch consumed rebind state: rebindStart = %d, want 0", got)
++	}
++}
++
++func TestNativeComputeSetBytesDoesNotFlushBeforeValidation(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	layout := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{{
++		Binding: 0, Visibility: gputypes.ShaderStageCompute,
++		Buffer: &gputypes.BufferBindingLayout{Type: gputypes.BufferBindingTypeUniform},
++	}})
++	group := resource.NewBindGroup(&resource.BindGroupInit{Layout: layout, HAL: &mockHALBindGroup{}})
++	rawP1 := newMockPipelineWithLayout(layout, true)
++
++	pass.SetPipeline(rawP1)
++	pass.SetBindGroup(0, group, nil)
++	pass.SetBytes(0, []byte{1, 2, 3, 4})
++	if len(raw.calls) != 0 {
++		t.Fatalf("SetBytes touched HAL before dispatch: %+v", raw.calls)
++	}
++	pass.DispatchThreads([3]uint32{0, 1, 1}, [3]uint32{64, 1, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("zero grid dispatch should record an error")
++	}
++	if len(raw.calls) != 0 {
++		t.Fatalf("failed dispatch flushed bind groups or inline bytes: %+v", raw.calls)
++	}
++
++	// Valid dispatch flushes bind groups first, then forwards inline bytes.
++	raw2 := &recordingNativePass{}
++	pass2, enc2 := newNativeComputePassNoPipeline(t, raw2)
++	pass2.SetPipeline(rawP1)
++	pass2.SetBindGroup(0, group, nil)
++	pass2.SetBytes(0, []byte{1, 2, 3, 4})
++	if len(raw2.calls) != 0 {
++		t.Fatalf("SetBytes touched HAL before dispatch: %+v", raw2.calls)
++	}
++	pass2.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{64, 1, 1})
++	if err := enc2.Core().Error(); err != nil {
++		t.Fatalf("unexpected encoder error: %v", err)
++	}
++	assertCallKinds(t, raw2, "bindgroup", "setbytes", "threads")
++}
++
++func TestNativeComputeSetBytesRequiresRawPipeline(t *testing.T) {
++	t.Run("before pipeline", func(t *testing.T) {
++		raw := &recordingNativePass{}
++		pass, enc := newNativeComputePassNoPipeline(t, raw)
++		pass.SetBytes(1, []byte{1, 2, 3, 4})
++		if enc.Core().Error() == nil {
++			t.Fatal("SetBytes before SetPipeline: want error")
++		}
++		if len(raw.calls) != 0 {
++			t.Errorf("unexpected HAL calls: %+v", raw.calls)
++		}
++	})
++	t.Run("non-raw pipeline", func(t *testing.T) {
++		raw := &recordingNativePass{}
++		pass, enc, _ := newNativeComputePassFixture(t, raw, false)
++		pass.SetBytes(1, []byte{1, 2, 3, 4})
++		if enc.Core().Error() == nil {
++			t.Fatal("SetBytes on non-raw-MS pipeline: want error")
++		}
++		if len(raw.calls) != 0 {
++			t.Errorf("unexpected HAL calls: %+v", raw.calls)
++		}
++	})
++}
++
+ func TestNativeComputeDerivedGridBoundaryAllowed(t *testing.T) {
+ 	raw := &recordingNativePass{}
+-	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass, enc, _ := newNativeComputePassFixture(t, raw, true)
+ 	pass.DispatchThreads([3]uint32{65535 * 32, 1, 1}, [3]uint32{32, 1, 1})
+ 	pass.DispatchThreadgroups([3]uint32{65535, 1, 1}, [3]uint32{256, 1, 1})
+ 	if err := enc.Core().Error(); err != nil {
+@@ -178,34 +542,75 @@ func TestNativeComputeDerivedGridBoundaryAllowed(t *testing.T) {
+ 	}
+ }
+ 
+-func TestNativeComputeUnsupportedBackendAndNonRawPipeline(t *testing.T) {
++func TestNativeComputeUnsupportedBackend(t *testing.T) {
+ 	raw := &plainHALPass{}
+-	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass, enc, _ := newNativeComputePassFixture(t, raw, true)
++
+ 	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{32, 1, 1})
+ 	if enc.Core().Error() == nil {
+ 		t.Fatal("DispatchThreads on backend without ComputePassNative: want error")
+ 	}
+ 
+-	raw2 := &recordingNativePass{}
+-	pass2, enc2 := newNativeComputePassFixture(t, raw2, false)
+-	pass2.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{32, 1, 1})
++	// Fresh fixture for SetBytes so the previous deferred error is not reused.
++	raw2 := &plainHALPass{}
++	pass2, enc2, _ := newNativeComputePassFixture(t, raw2, true)
++	pass2.SetBytes(1, []byte{1, 2, 3, 4})
+ 	if enc2.Core().Error() == nil {
+-		t.Fatal("DispatchThreads on non-raw pipeline: want error")
++		t.Fatal("SetBytes on backend without ComputePassNative: want error")
+ 	}
+-	if len(raw2.calls) != 0 {
+-		t.Errorf("unexpected HAL calls: %+v", raw2.calls)
++}
++
++func TestNativeComputeRequiresRawMSLPipeline(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc, _ := newNativeComputePassFixture(t, raw, false)
++
++	pass.DispatchThreads([3]uint32{64, 1, 1}, [3]uint32{32, 1, 1})
++	if enc.Core().Error() == nil {
++		t.Fatal("DispatchThreads on non-raw-MS pipeline: want error")
++	}
++	if len(raw.calls) != 0 {
++		t.Errorf("unexpected HAL calls: %+v", raw.calls)
+ 	}
+ }
+ 
+ func TestNativeComputeThreadgroupPipelineLimit(t *testing.T) {
+ 	raw := &recordingNativePass{}
+-	pass, enc := newNativeComputePassFixture(t, raw, true)
++	pass, enc, pl := newNativeComputePassFixture(t, raw, true)
++	// Replace with a pipeline whose maxTotalThreadsPerThreadgroup is lower
++	// than the device limit.
+ 	low := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
+ 		HAL: &mockNativePipeline{native: true, max: 256},
+ 	})
+ 	pass.SetPipeline(low)
++	_ = pl
+ 	pass.DispatchThreads([3]uint32{1024, 1, 1}, [3]uint32{32, 16, 1})
+ 	if enc.Core().Error() == nil {
+ 		t.Fatal("threadgroup over pipeline maxTotalThreadsPerThreadgroup: want error")
+ 	}
+ }
++
++func TestNativeComputeSetBindGroupClearsNonInlineOverride(t *testing.T) {
++	raw := &recordingNativePass{}
++	pass, enc := newNativeComputePassNoPipeline(t, raw)
++	bgl := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++		{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++	})
++	bgl.SetInlineBindings([]uint32{1})
++	pl := newMockPipelineWithLayout(bgl, true)
++	bg := resource.NewBindGroup(&resource.BindGroupInit{Layout: bgl, HAL: &mockHALBindGroup{}})
++	pass.SetPipeline(pl)
++	pass.SetBytes(0, []byte{1, 2, 3, 4})
++	pass.SetBytes(1, []byte{5, 6, 7, 8})
++	pass.SetBindGroup(0, bg, nil)
++	pass.DispatchThreads([3]uint32{32, 1, 1}, [3]uint32{32, 1, 1})
++	if err := enc.Core().Error(); err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if got := pass.inlineBytes[0]; got != nil {
++		t.Errorf("non-inline slot 0 not cleared by SetBindGroup: %v", got)
++	}
++	if len(pass.inlineBytes[1]) != 4 {
++		t.Errorf("inline slot 1 should persist after SetBindGroup: %v", pass.inlineBytes[1])
++	}
++}
+diff --git a/tools/apigolden/testdata/api_rust.txt b/tools/apigolden/testdata/api_rust.txt
+index 6feab8d..f9141eb 100644
+--- a/tools/apigolden/testdata/api_rust.txt
++++ b/tools/apigolden/testdata/api_rust.txt
+@@ -211,6 +211,7 @@ method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, thread
+ method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
++method (*ComputePassEncoder) SetBytes(binding uint32, data []byte)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+ 
+ type ComputePipeline struct {
+diff --git a/tools/apigolden/testdata/api_wasm.txt b/tools/apigolden/testdata/api_wasm.txt
+index a3ac545..999b9d3 100644
+--- a/tools/apigolden/testdata/api_wasm.txt
++++ b/tools/apigolden/testdata/api_wasm.txt
+@@ -211,6 +211,7 @@ method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, thread
+ method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
++method (*ComputePassEncoder) SetBytes(binding uint32, data []byte)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+ 
+ type ComputePipeline struct {
+diff --git a/tools/apigolden/testdata/api_windows.txt b/tools/apigolden/testdata/api_windows.txt
+index 0a9ad9b..c745b25 100644
+--- a/tools/apigolden/testdata/api_windows.txt
++++ b/tools/apigolden/testdata/api_windows.txt
+@@ -213,6 +213,7 @@ method (*ComputePassEncoder) DispatchThreadgroups(threadgroups [3]uint32, thread
+ method (*ComputePassEncoder) DispatchThreads(threads [3]uint32, threadsPerThreadgroup [3]uint32)
+ method (*ComputePassEncoder) End() error
+ method (*ComputePassEncoder) SetBindGroup(index uint32, group *BindGroup, offsets []uint32)
++method (*ComputePassEncoder) SetBytes(binding uint32, data []byte)
+ method (*ComputePassEncoder) SetPipeline(pipeline *ComputePipeline)
+ 
+ type ComputePassTimestampWrites struct {

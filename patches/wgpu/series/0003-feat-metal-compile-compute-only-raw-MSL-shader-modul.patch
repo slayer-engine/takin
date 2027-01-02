@@ -1,0 +1,670 @@
+From fdabcdae5be52b48d10e59cd163a044053e2c037 Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:51:23 -0800
+Subject: [PATCH 3/8] feat(metal): compile compute-only raw MSL shader modules
+
+---
+ internal/core/error.go                | 13 +++++
+ internal/core/error_test.go           |  5 ++
+ internal/core/native_msl_test.go      | 47 +++++++++++++++
+ internal/core/shader_features.go      |  5 ++
+ internal/core/validate.go             | 18 ++++--
+ internal/core/validate_test.go        |  5 ++
+ internal/device/device_native.go      | 36 ++++++++++++
+ internal/device/native_msl_test.go    | 82 +++++++++++++++++++++++++++
+ internal/hal/descriptor.go            |  5 ++
+ internal/hal/dx12/device.go           |  3 +
+ internal/hal/gles/shader.go           |  3 +
+ internal/hal/metal/device.go          | 34 +++++++++++
+ internal/hal/metal/langversion.go     | 23 ++++++++
+ internal/hal/metal/native_msl_test.go | 12 ++++
+ internal/hal/metal/resource.go        |  2 +
+ internal/hal/noop/device.go           |  5 +-
+ internal/hal/resource.go              |  7 +++
+ internal/hal/software/device.go       |  3 +
+ internal/hal/vulkan/device.go         |  3 +
+ internal/resource/shader_native.go    | 16 ++++++
+ tools/apigolden/main.go               |  8 ++-
+ 21 files changed, 328 insertions(+), 7 deletions(-)
+ create mode 100644 internal/core/native_msl_test.go
+ create mode 100644 internal/device/native_msl_test.go
+
+diff --git a/internal/core/error.go b/internal/core/error.go
+index 60e7efd..c58f27a 100644
+--- a/internal/core/error.go
++++ b/internal/core/error.go
+@@ -608,6 +608,9 @@ type CreateShaderModuleError struct {
+ 	// Cause is naga's error for CreateShaderModuleErrorParsing and
+ 	// CreateShaderModuleErrorValidation.
+ 	Cause error
++	// HasMSL is set on CreateShaderModuleErrorDualSource when MSL was one of
++	// the conflicting sources.
++	HasMSL bool
+ }
+ 
+ // Error implements the error interface.
+@@ -621,6 +624,9 @@ func (e *CreateShaderModuleError) Error() string {
+ 	case CreateShaderModuleErrorNoSource:
+ 		return fmt.Sprintf("shader module %q: must provide either WGSL or SPIRV source", label)
+ 	case CreateShaderModuleErrorDualSource:
++		if e.HasMSL {
++			return fmt.Sprintf("shader module %q: must not combine MSL with WGSL or SPIR-V source", label)
++		}
+ 		return fmt.Sprintf("shader module %q: must not provide both WGSL and SPIRV source", label)
+ 	case CreateShaderModuleErrorHAL:
+ 		return fmt.Sprintf("shader module %q: HAL error: %v", label, e.HALError)
+@@ -743,6 +749,10 @@ const (
+ 	// Rust wgpu-types codes VertexFormat as an enum, so wgpu-core needs no
+ 	// equivalent check.
+ 	CreateRenderPipelineErrorInvalidVertexFormat
++	// CreateRenderPipelineErrorRawMSLUnsupported indicates a render stage uses
++	// a raw MSL shader module. Native MSL is a compute-only extension; Stage
++	// names the rejected stage.
++	CreateRenderPipelineErrorRawMSLUnsupported
+ )
+ 
+ // CreateRenderPipelineError represents an error during render pipeline creation.
+@@ -879,6 +889,9 @@ func (e *CreateRenderPipelineError) vertexAttributeMessage(label string) string
+ 	case CreateRenderPipelineErrorInvalidVertexFormat:
+ 		return fmt.Sprintf("render pipeline %q: vertex buffer [%d] attribute at shaderLocation %d: vertex format %d is not a valid GPUVertexFormat",
+ 			label, e.BufferIndex, e.ShaderLocation, e.AttributeFormatValue)
++	case CreateRenderPipelineErrorRawMSLUnsupported:
++		return fmt.Sprintf("render pipeline %q: %s stage: raw MSL shader modules are compute-only",
++			label, e.Stage)
+ 	default:
+ 		return fmt.Sprintf("render pipeline %q: unknown error", label)
+ 	}
+diff --git a/internal/core/error_test.go b/internal/core/error_test.go
+index c5a2136..18b1f92 100644
+--- a/internal/core/error_test.go
++++ b/internal/core/error_test.go
+@@ -511,6 +511,11 @@ func TestCreateShaderModuleError_AllKinds(t *testing.T) {
+ 			err:     &CreateShaderModuleError{Kind: CreateShaderModuleErrorDualSource, Label: "shader2"},
+ 			wantSub: "must not provide both",
+ 		},
++		{
++			name:    "DualSourceWithMSL",
++			err:     &CreateShaderModuleError{Kind: CreateShaderModuleErrorDualSource, Label: "shader2", HasMSL: true},
++			wantSub: "must not combine MSL",
++		},
+ 		{
+ 			name:    "HAL",
+ 			err:     &CreateShaderModuleError{Kind: CreateShaderModuleErrorHAL, Label: "shader3", HALError: halErr},
+diff --git a/internal/core/native_msl_test.go b/internal/core/native_msl_test.go
+new file mode 100644
+index 0000000..2380f47
+--- /dev/null
++++ b/internal/core/native_msl_test.go
+@@ -0,0 +1,47 @@
++//go:build !(js && wasm)
++
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package core
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/wgpu/internal/hal"
++)
++
++func TestValidateShaderModuleDescriptor_MSL(t *testing.T) {
++	t.Run("valid raw MSL", func(t *testing.T) {
++		desc := &hal.ShaderModuleDescriptor{
++			Label:  "msl",
++			Source: hal.ShaderSource{MSL: "kernel void main() {}"},
++		}
++		if err := ValidateShaderModuleDescriptor(desc, 0); err != nil {
++			t.Fatalf("ValidateShaderModuleDescriptor: %v", err)
++		}
++		if desc.IR != nil {
++			t.Fatal("raw MSL must not produce naga IR")
++		}
++	})
++
++	for name, src := range map[string]hal.ShaderSource{
++		"WGSL+MSL":  {WGSL: "@compute fn main() {}", MSL: "kernel void main() {}"},
++		"SPIRV+MSL": {SPIRV: []uint32{0x07230203}, MSL: "kernel void main() {}"},
++		"all three": {WGSL: "@compute fn main() {}", SPIRV: []uint32{0x07230203}, MSL: "kernel void main() {}"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			desc := &hal.ShaderModuleDescriptor{Label: "bad", Source: src}
++			err := ValidateShaderModuleDescriptor(desc, gputypes.Features(0))
++			var csme *CreateShaderModuleError
++			if !errors.As(err, &csme) || csme.Kind != CreateShaderModuleErrorDualSource {
++				t.Fatalf("got %v, want DualSource", err)
++			}
++			if !csme.HasMSL {
++				t.Error("HasMSL should be set for MSL conflicts")
++			}
++		})
++	}
++}
+diff --git a/internal/core/shader_features.go b/internal/core/shader_features.go
+index 1b3498e..ae869bf 100644
+--- a/internal/core/shader_features.go
++++ b/internal/core/shader_features.go
+@@ -14,6 +14,11 @@ import (
+ )
+ 
+ func validateShaderModuleFeatures(desc *hal.ShaderModuleDescriptor, features gputypes.Features) error {
++	if desc.Source.MSL != "" {
++		// Raw MSL is validated by the Metal compiler in the backend. It has no
++		// naga IR or capability set here.
++		return nil
++	}
+ 	if desc.Source.WGSL != "" {
+ 		module, err := lowerWGSLShaderModule(desc.Label, desc.Source.WGSL, features)
+ 		if err != nil {
+diff --git a/internal/core/validate.go b/internal/core/validate.go
+index 88ac086..2ace45a 100644
+--- a/internal/core/validate.go
++++ b/internal/core/validate.go
+@@ -288,20 +288,28 @@ func ValidateShaderModuleDescriptor(desc *hal.ShaderModuleDescriptor, features g
+ 	label := desc.Label
+ 	hasWGSL := desc.Source.WGSL != ""
+ 	hasSPIRV := len(desc.Source.SPIRV) > 0
++	hasMSL := desc.Source.MSL != ""
++	sources := 0
++	for _, present := range []bool{hasWGSL, hasSPIRV, hasMSL} {
++		if present {
++			sources++
++		}
++	}
+ 
+ 	// SM1: Must have at least one source.
+-	if !hasWGSL && !hasSPIRV {
++	if sources == 0 {
+ 		return &CreateShaderModuleError{
+ 			Kind:  CreateShaderModuleErrorNoSource,
+ 			Label: label,
+ 		}
+ 	}
+ 
+-	// SM2: Must not have both.
+-	if hasWGSL && hasSPIRV {
++	// SM2: Must not have more than one.
++	if sources > 1 {
+ 		return &CreateShaderModuleError{
+-			Kind:  CreateShaderModuleErrorDualSource,
+-			Label: label,
++			Kind:   CreateShaderModuleErrorDualSource,
++			Label:  label,
++			HasMSL: hasMSL,
+ 		}
+ 	}
+ 
+diff --git a/internal/core/validate_test.go b/internal/core/validate_test.go
+index b4258b5..d75d12f 100644
+--- a/internal/core/validate_test.go
++++ b/internal/core/validate_test.go
+@@ -1470,6 +1470,11 @@ func TestCreateShaderModuleError_Error(t *testing.T) {
+ 			err:      &CreateShaderModuleError{Kind: CreateShaderModuleErrorDualSource, Label: "test"},
+ 			contains: "must not provide both",
+ 		},
++		{
++			name:     "dual source with MSL",
++			err:      &CreateShaderModuleError{Kind: CreateShaderModuleErrorDualSource, Label: "test", HasMSL: true},
++			contains: "must not combine MSL",
++		},
+ 	}
+ 
+ 	for _, tt := range tests {
+diff --git a/internal/device/device_native.go b/internal/device/device_native.go
+index 593c3bf..45c6701 100644
+--- a/internal/device/device_native.go
++++ b/internal/device/device_native.go
+@@ -680,6 +680,17 @@ func (d *Device) createShaderModule(halDesc *hal.ShaderModuleDescriptor, registe
+ 		return nil, err
+ 	}
+ 
++	if halDesc.Source.MSL != "" {
++		cap, ok := halDevice.(hal.NativeMSLDevice)
++		if !ok || !cap.SupportsNativeMSL() {
++			return nil, &core.CreateShaderModuleError{
++				Kind:     core.CreateShaderModuleErrorHAL,
++				Label:    halDesc.Label,
++				HALError: fmt.Errorf("wgpu: raw MSL shader source requires a backend with native MSL support"),
++			}
++		}
++	}
++
+ 	if !d.beginChildCreation() {
+ 		return nil, core.ErrReleased
+ 	}
+@@ -693,6 +704,7 @@ func (d *Device) createShaderModule(halDesc *hal.ShaderModuleDescriptor, registe
+ 	// wgpu-core keeps the naga module and its info on the ShaderModule for
+ 	// Interface::check_stage. SPIR-V modules have none.
+ 	module := resource.NewShaderModule(halModule, d, halDesc.IR, halDesc.Info)
++	module.SetRawMSL(halDesc.Source.MSL != "")
+ 	if halDesc.IR == nil && len(halDesc.Source.SPIRV) > 0 {
+ 		module.ArmSPIRVWorkgroups(halDesc.Source.SPIRV)
+ 	}
+@@ -1515,6 +1527,13 @@ func (d *Device) internalRenderPipelineRef(label string, halDevice hal.Device, h
+ // and the fragment stage to the overrides of each stage's entry point, as
+ // validateComputeShader does for compute.
+ func validateRenderStageOverrides(halDesc *hal.RenderPipelineDescriptor, extras RenderPipelineExtras) error {
++	if extras.VertexModule.IsRawMSL() {
++		return &core.CreateRenderPipelineError{
++			Kind:  core.CreateRenderPipelineErrorRawMSLUnsupported,
++			Label: halDesc.Label,
++			Stage: "vertex",
++		}
++	}
+ 	if _, _, _, err := extras.VertexModule.SpecializedEntryPoint(ir.StageVertex, halDesc.Vertex.EntryPoint, halDesc.Vertex.Constants); err != nil {
+ 		return &core.CreateRenderPipelineError{
+ 			Kind:  core.CreateRenderPipelineErrorPipelineConstants,
+@@ -1526,6 +1545,13 @@ func validateRenderStageOverrides(halDesc *hal.RenderPipelineDescriptor, extras
+ 	if !extras.HasFragment {
+ 		return nil
+ 	}
++	if extras.FragmentModule.IsRawMSL() {
++		return &core.CreateRenderPipelineError{
++			Kind:  core.CreateRenderPipelineErrorRawMSLUnsupported,
++			Label: halDesc.Label,
++			Stage: "fragment",
++		}
++	}
+ 	var fs hal.FragmentState
+ 	if halDesc.Fragment != nil {
+ 		fs = *halDesc.Fragment
+@@ -1742,6 +1768,16 @@ func (d *Device) CreateComputePipeline(halDesc *hal.ComputePipelineDescriptor, m
+ // limits, after the pipeline constants are applied.
+ func (d *Device) validateComputeShader(halDesc *hal.ComputePipelineDescriptor, module *resource.ShaderModule) error {
+ 	entryPoint := halDesc.Compute.EntryPoint
++	if module.IsRawMSL() {
++		if len(halDesc.Compute.Constants) > 0 {
++			return &core.CreateComputePipelineError{
++				Kind:  core.CreateComputePipelineErrorPipelineConstants,
++				Label: halDesc.Label,
++				Cause: fmt.Errorf("raw MSL pipelines do not accept naga pipeline constants"),
++			}
++		}
++		return nil
++	}
+ 	if module.IRModule() == nil {
+ 		if size, ok := module.SPIRVWorkgroupSize(entryPoint); ok {
+ 			return d.validateComputeWorkgroupSize(halDesc.Label, size)
+diff --git a/internal/device/native_msl_test.go b/internal/device/native_msl_test.go
+new file mode 100644
+index 0000000..1120541
+--- /dev/null
++++ b/internal/device/native_msl_test.go
+@@ -0,0 +1,82 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package device
++
++import (
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/gogpu/naga/valid"
++	"github.com/gogpu/wgpu/internal/core"
++	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/resource"
++)
++
++func TestCreateShaderModuleRawMSLRequiresNativeBackend(t *testing.T) {
++	d := newTestDevice(nil)
++	_, err := d.CreateShaderModule(&hal.ShaderModuleDescriptor{
++		Label:  "raw-msl",
++		Source: hal.ShaderSource{MSL: "kernel void main() {}"},
++	})
++	if err == nil {
++		t.Fatal("expected error on backend without NativeMSLDevice")
++	}
++	if !strings.Contains(err.Error(), "native MSL") {
++		t.Fatalf("error = %v, want native MSL mention", err)
++	}
++}
++
++func TestRawMSLComputeOnlyRenderRejected(t *testing.T) {
++	raw := resource.NewShaderModule(nil, nil, nil, valid.ModuleInfo{})
++	raw.SetRawMSL(true)
++	plain := resource.NewShaderModule(nil, nil, nil, valid.ModuleInfo{})
++
++	halDesc := &hal.RenderPipelineDescriptor{Label: "raw-render"}
++	cases := []struct {
++		name  string
++		ext   RenderPipelineExtras
++		stage string
++	}{
++		{"vertex raw", RenderPipelineExtras{VertexModule: raw}, "vertex"},
++		{"fragment raw", RenderPipelineExtras{VertexModule: plain, FragmentModule: raw, HasFragment: true}, "fragment"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			err := validateRenderStageOverrides(halDesc, tc.ext)
++			var rpErr *core.CreateRenderPipelineError
++			if !errors.As(err, &rpErr) || rpErr.Kind != core.CreateRenderPipelineErrorRawMSLUnsupported {
++				t.Fatalf("got %v, want RawMSLUnsupported", err)
++			}
++			if rpErr.Stage != tc.stage {
++				t.Errorf("Stage = %q, want %q", rpErr.Stage, tc.stage)
++			}
++			if !strings.Contains(err.Error(), "compute-only") {
++				t.Errorf("error %q should mention compute-only", err)
++			}
++		})
++	}
++}
++
++func TestValidateComputeShaderRawMSL(t *testing.T) {
++	module := resource.NewShaderModule(nil, nil, nil, valid.ModuleInfo{})
++	module.SetRawMSL(true)
++
++	var d Device
++	desc := &hal.ComputePipelineDescriptor{Label: "raw", Compute: hal.ComputeState{EntryPoint: "main"}}
++	if err := d.validateComputeShader(desc, module); err != nil {
++		t.Fatalf("raw MSL without constants: %v", err)
++	}
++	desc.Compute.Constants = map[string]float64{"x": 1}
++	err := d.validateComputeShader(desc, module)
++	if err == nil {
++		t.Fatal("raw MSL with constants: want error")
++	}
++	var cpErr *core.CreateComputePipelineError
++	if !errors.As(err, &cpErr) || cpErr.Kind != core.CreateComputePipelineErrorPipelineConstants {
++		t.Fatalf("error = %v, want PipelineConstants", err)
++	}
++}
+diff --git a/internal/hal/descriptor.go b/internal/hal/descriptor.go
+index 6d2e6fa..b326260 100644
+--- a/internal/hal/descriptor.go
++++ b/internal/hal/descriptor.go
+@@ -395,6 +395,11 @@ type ShaderSource struct {
+ 
+ 	// SPIRV is the SPIR-V bytecode (if present).
+ 	SPIRV []uint32
++
++	// MSL is raw Metal Shading Language source (Metal-only native extension).
++	// It is mutually exclusive with WGSL and SPIRV and is compiled directly by
++	// the Metal backend without naga lowering.
++	MSL string
+ }
+ 
+ // RenderPipelineDescriptor describes a render pipeline.
+diff --git a/internal/hal/dx12/device.go b/internal/hal/dx12/device.go
+index b4fab74..cfd36ea 100644
+--- a/internal/hal/dx12/device.go
++++ b/internal/hal/dx12/device.go
+@@ -2211,6 +2211,9 @@ func (d *Device) CreateShaderModule(desc *hal.ShaderModuleDescriptor) (hal.Shade
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("BUG: shader module descriptor is nil in DX12.CreateShaderModule — core validation gap")
+ 	}
++	if desc.Source.MSL != "" {
++		return nil, fmt.Errorf("dx12: raw MSL shader source requires the Metal backend")
++	}
+ 
+ 	module := &ShaderModule{
+ 		entryPoints: make(map[string][]byte),
+diff --git a/internal/hal/gles/shader.go b/internal/hal/gles/shader.go
+index 852def8..39771eb 100644
+--- a/internal/hal/gles/shader.go
++++ b/internal/hal/gles/shader.go
+@@ -23,6 +23,9 @@ import (
+ // pipeline stage (compileWGSLToGLSL), because the GL binding slots come from
+ // the pipeline layout and override values from the pipeline.
+ func newShaderModule(desc *hal.ShaderModuleDescriptor, glCtx *gl.Context) (*ShaderModule, error) {
++	if desc.Source.MSL != "" {
++		return nil, fmt.Errorf("gles: raw MSL shader source requires the Metal backend")
++	}
+ 	sm := &ShaderModule{source: desc.Source, glCtx: glCtx}
+ 	if desc.Source.WGSL != "" || len(desc.Source.SPIRV) > 0 {
+ 		irModule, err := shaderir.LowerDescriptor(desc)
+diff --git a/internal/hal/metal/device.go b/internal/hal/metal/device.go
+index d9d1a08..eb04e72 100644
+--- a/internal/hal/metal/device.go
++++ b/internal/hal/metal/device.go
+@@ -37,6 +37,9 @@ const (
+ 	mtlBindingTypeInstanceAS     = 26     // MTLBindingTypeInstanceAccelerationStructure
+ )
+ 
++// SupportsNativeMSL reports that the Metal device accepts raw MSL source.
++func (d *Device) SupportsNativeMSL() bool { return true }
++
+ // maxCommandBuffers is the maximum number of uncompleted command buffers the
+ // device's command queue may have outstanding. The queue is created from an
+ // MTLCommandQueueDescriptor that sets it (the value of Rust wgpu-hal's
+@@ -660,6 +663,29 @@ func (d *Device) DestroyPipelineLayout(layout hal.PipelineLayout) {
+ // Reference: Rust wgpu-hal metal/device.rs:138-145 (load_shader takes the
+ // pipeline layout and is called from create_*_pipeline).
+ func (d *Device) CreateShaderModule(desc *hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
++	if desc.Source.MSL != "" {
++		if desc.Source.WGSL != "" || len(desc.Source.SPIRV) > 0 {
++			return nil, fmt.Errorf("metal: raw MSL source is mutually exclusive with WGSL and SPIR-V")
++		}
++		pool := NewAutoreleasePool()
++		defer pool.Drain()
++		library, errorPtr := d.newRawLibraryWithSource(desc.Source.MSL)
++		if library == 0 {
++			errMsg := unknownError
++			if errorPtr != 0 {
++				if details := formatNSError(errorPtr); details != "" {
++					errMsg = details
++				}
++			}
++			return nil, fmt.Errorf("metal: failed to compile raw MSL: %s", errMsg)
++		}
++		return &ShaderModule{
++			source:     desc.Source,
++			device:     d,
++			rawMSL:     true,
++			rawLibrary: library,
++		}, nil
++	}
+ 	if desc.Source.WGSL == "" && len(desc.Source.SPIRV) == 0 {
+ 		return &ShaderModule{source: desc.Source, device: d}, nil
+ 	}
+@@ -734,6 +760,9 @@ type librarySpec struct {
+ // Reference: Rust wgpu-hal metal/device.rs load_shader (per_entry_point_map
+ // from layout.per_stage_map, one entry point per library).
+ func (d *Device) compileLibrary(module *ShaderModule, layout *PipelineLayout, spec librarySpec) (*compiledLibrary, error) {
++	if module.rawMSL {
++		return nil, fmt.Errorf("metal: raw MSL shader modules are compute-only")
++	}
+ 	if module == nil || module.irModule == nil {
+ 		return nil, fmt.Errorf("metal: shader module has no WGSL or SPIR-V source")
+ 	}
+@@ -855,6 +884,11 @@ func (d *Device) DestroyShaderModule(module hal.ShaderModule) {
+ 	if !ok || mtlModule == nil {
+ 		return
+ 	}
++	if mtlModule.rawLibrary != 0 {
++		Release(mtlModule.rawLibrary)
++		mtlModule.rawLibrary = 0
++	}
++	mtlModule.rawMSL = false
+ 	mtlModule.irModule = nil
+ 	mtlModule.device = nil
+ }
+diff --git a/internal/hal/metal/langversion.go b/internal/hal/metal/langversion.go
+index 02e583c..eab782f 100644
+--- a/internal/hal/metal/langversion.go
++++ b/internal/hal/metal/langversion.go
+@@ -82,3 +82,26 @@ func (d *Device) newLibraryWithSource(source string) (library, nsError ID) {
+ 	pinner.Unpin()
+ 	return library, errorPtr
+ }
++
++// newRawLibraryWithSource compiles raw MSL source with default MTLCompileOptions,
++// matching the existing native Metal bridge ([MTLCompileOptions new]): no
++// explicit languageVersion and preserveInvariance left at its default. This is
++// deliberately distinct from newLibraryWithSource, which configures options for
++// the GoGPU Naga-generated MSL path.
++func (d *Device) newRawLibraryWithSource(source string) (library, nsError ID) {
++	str := NSString(source)
++	defer Release(str)
++
++	options := MsgSend(MsgSend(ID(GetClass("MTLCompileOptions")), Sel("alloc")), Sel("init"))
++	if options != 0 {
++		defer Release(options)
++	}
++
++	var errorPtr ID
++	var pinner runtime.Pinner
++	pinner.Pin(&errorPtr)
++	library = MsgSend(d.raw, Sel("newLibraryWithSource:options:error:"),
++		uintptr(str), uintptr(options), uintptr(unsafe.Pointer(&errorPtr)))
++	pinner.Unpin()
++	return library, errorPtr
++}
+diff --git a/internal/hal/metal/native_msl_test.go b/internal/hal/metal/native_msl_test.go
+index dc019ad..8cd1698 100644
+--- a/internal/hal/metal/native_msl_test.go
++++ b/internal/hal/metal/native_msl_test.go
+@@ -43,6 +43,18 @@ func asEntry(binding uint32) gputypes.BindGroupLayoutEntry {
+ 	}
+ }
+ 
++func TestCompileLibraryRejectsRawMSLComputeOnly(t *testing.T) {
++	var d Device
++	module := &ShaderModule{rawMSL: true}
++	_, err := d.compileLibrary(module, nil, librarySpec{stage: ir.StageVertex, entryPoint: "vs"})
++	if err == nil {
++		t.Fatal("compileLibrary should reject raw MSL module")
++	}
++	if !strings.Contains(err.Error(), "compute-only") {
++		t.Errorf("error = %v, want compute-only", err)
++	}
++}
++
+ func TestMapRawMSLReflectionWithInlineSlotAndAS(t *testing.T) {
+ 	layout := rawMSLTestStageLayout(t,
+ 		[]gputypes.BindGroupLayoutEntry{
+diff --git a/internal/hal/metal/resource.go b/internal/hal/metal/resource.go
+index adc134b..8f3080c 100644
+--- a/internal/hal/metal/resource.go
++++ b/internal/hal/metal/resource.go
+@@ -153,6 +153,8 @@ type ShaderModule struct {
+ 	irModule       *shaderir.Module // nil unless the module was created from WGSL
+ 	device         *Device
+ 	workgroupSizes map[string][3]uint32 // entry point name -> workgroup size; not final for a module with overrides (see compiledLibrary)
++	rawMSL         bool                 // created from raw MSL source
++	rawLibrary     ID                   // id<MTLLibrary> compiled once for rawMSL; 0 otherwise
+ }
+ 
+ // Destroy releases the shader module.
+diff --git a/internal/hal/noop/device.go b/internal/hal/noop/device.go
+index b3f65c0..db820f5 100644
+--- a/internal/hal/noop/device.go
++++ b/internal/hal/noop/device.go
+@@ -97,7 +97,10 @@ func (d *Device) CreatePipelineLayout(_ *hal.PipelineLayoutDescriptor) (hal.Pipe
+ func (d *Device) DestroyPipelineLayout(_ hal.PipelineLayout) {}
+ 
+ // CreateShaderModule creates a noop shader module.
+-func (d *Device) CreateShaderModule(_ *hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
++func (d *Device) CreateShaderModule(desc *hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
++	if desc != nil && desc.Source.MSL != "" {
++		return nil, fmt.Errorf("noop: raw MSL shader source requires the Metal backend")
++	}
+ 	return &Resource{}, nil
+ }
+ 
+diff --git a/internal/hal/resource.go b/internal/hal/resource.go
+index 3f9181c..25ae5fd 100644
+--- a/internal/hal/resource.go
++++ b/internal/hal/resource.go
+@@ -104,6 +104,13 @@ type ComputePipeline interface {
+ 	Resource
+ }
+ 
++// NativeMSLDevice is an optional device capability for raw MSL source modules.
++// A backend that implements it with SupportsNativeMSL true accepts
++// ShaderSource.MSL; other backends refuse it.
++type NativeMSLDevice interface {
++	SupportsNativeMSL() bool
++}
++
+ // CommandBuffer holds recorded GPU commands.
+ // Command buffers are immutable after encoding and can be submitted to a queue.
+ type CommandBuffer interface {
+diff --git a/internal/hal/software/device.go b/internal/hal/software/device.go
+index f23d6eb..3d66ea4 100644
+--- a/internal/hal/software/device.go
++++ b/internal/hal/software/device.go
+@@ -335,6 +335,9 @@ func (d *Device) DestroyPipelineLayout(_ hal.PipelineLayout) {}
+ // A WGSL module with overrides keeps only its IR; every pipeline stage
+ // specializes it (specializeStage).
+ func (d *Device) CreateShaderModule(desc *hal.ShaderModuleDescriptor) (hal.ShaderModule, error) {
++	if desc.Source.MSL != "" {
++		return nil, fmt.Errorf("software: raw MSL shader source requires the Metal backend")
++	}
+ 	sm := &ShaderModule{desc: desc}
+ 
+ 	switch {
+diff --git a/internal/hal/vulkan/device.go b/internal/hal/vulkan/device.go
+index ffba64e..ebd4a4c 100644
+--- a/internal/hal/vulkan/device.go
++++ b/internal/hal/vulkan/device.go
+@@ -1403,6 +1403,9 @@ func (d *Device) CreateShaderModule(desc *hal.ShaderModuleDescriptor) (hal.Shade
+ 	if desc == nil {
+ 		return nil, fmt.Errorf("BUG: shader module descriptor is nil in Vulkan.CreateShaderModule — core validation gap")
+ 	}
++	if desc.Source.MSL != "" {
++		return nil, fmt.Errorf("vulkan: raw MSL shader source requires the Metal backend")
++	}
+ 
+ 	sm := &ShaderModule{label: desc.Label, device: d}
+ 	var words []uint32
+diff --git a/internal/resource/shader_native.go b/internal/resource/shader_native.go
+index a8a8e0d..2b795eb 100644
+--- a/internal/resource/shader_native.go
++++ b/internal/resource/shader_native.go
+@@ -43,6 +43,10 @@ type ShaderModule struct {
+ 	// A pointer, like irInfo, so ShaderModule stays comparable; nil for a
+ 	// WGSL module.
+ 	spirvWorkgroups *spirvWorkgroups
++	// rawMSL marks a module created from raw Metal Shading Language source.
++	// Such a module has neither naga IR nor SPIR-V workgroups; Metal compiles
++	// it directly.
++	rawMSL bool
+ }
+ 
+ // spirvWorkgroups maps a compute entry point's name to its LocalSize.
+@@ -206,6 +210,18 @@ func (m *ShaderModule) IRModule() *ir.Module {
+ 	return m.irModule
+ }
+ 
++// SetRawMSL marks the module as compiled from raw MSL source.
++func (m *ShaderModule) SetRawMSL(raw bool) {
++	if m != nil {
++		m.rawMSL = raw
++	}
++}
++
++// IsRawMSL reports whether the module was created from raw MSL source.
++func (m *ShaderModule) IsRawMSL() bool {
++	return m != nil && m.rawMSL
++}
++
+ // armSPIRVWorkgroups records the LocalSize of each compute entry point of a
+ // SPIR-V module given to CreateShaderModule, so pipeline creation can check it
+ // against the limits. WGSL modules carry the same information in their IR.
+diff --git a/tools/apigolden/main.go b/tools/apigolden/main.go
+index 7042929..8d8aaad 100644
+--- a/tools/apigolden/main.go
++++ b/tools/apigolden/main.go
+@@ -265,7 +265,13 @@ func goList(root string, c config) ([]listedPackage, error) {
+ 	var stderr bytes.Buffer
+ 	cmd.Stderr = &stderr
+ 	out, err := cmd.Output()
+-	if err != nil {
++	// `go list -e -export ./...` may exit non-zero when an internal package
++	// excluded by the build context (for example a native-only helper on
++	// GOOS=js GOARCH=wasm) cannot be exported, while still emitting complete
++	// JSON for every package, including the public packages this tool keeps.
++	// Decode whatever was emitted; load checks per-package Error for included
++	// packages. Only an empty failed run is fatal here.
++	if err != nil && len(out) == 0 {
+ 		return nil, fmt.Errorf("go list: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+ 	}
+ 

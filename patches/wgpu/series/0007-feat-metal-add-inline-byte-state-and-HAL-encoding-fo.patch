@@ -1,0 +1,564 @@
+From ba8929903d80e080318ce6d5634266f161d89ffc Mon Sep 17 00:00:00 2001
+From: jane-michelle arc <jmich@fastmail.nl>
+Date: Fri, 1 Jan 2027 18:55:02 -0800
+Subject: [PATCH 7/8] feat(metal): add inline byte state and HAL encoding for
+ raw MSL
+
+---
+ internal/core/command.go                 |  10 ++
+ internal/encoder/inline_validate.go      |  76 +++++++++++++
+ internal/encoder/inline_validate_test.go |  82 ++++++++++++++
+ internal/encoder/native_msl_test.go      |   2 +
+ internal/hal/command.go                  |  25 ++++-
+ internal/hal/metal/encoder.go            |  41 +++++++
+ internal/hal/metal/inline_bytes.go       |  73 +++++++++++++
+ internal/hal/metal/inline_bytes_test.go  | 130 +++++++++++++++++++++++
+ 8 files changed, 437 insertions(+), 2 deletions(-)
+ create mode 100644 internal/encoder/inline_validate.go
+ create mode 100644 internal/encoder/inline_validate_test.go
+ create mode 100644 internal/hal/metal/inline_bytes.go
+ create mode 100644 internal/hal/metal/inline_bytes_test.go
+
+diff --git a/internal/core/command.go b/internal/core/command.go
+index 063d444..9882102 100644
+--- a/internal/core/command.go
++++ b/internal/core/command.go
+@@ -1944,6 +1944,16 @@ func (p *CoreComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerTh
+ 	}
+ }
+ 
++// SetBytes forwards inline bytes to a HAL pass with raw MSL support.
++func (p *CoreComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	if p.ended {
++		return
++	}
++	if native, ok := p.raw.(hal.ComputePassNative); ok && native != nil {
++		native.SetBytes(binding, data)
++	}
++}
++
+ // End ends the compute pass.
+ func (p *CoreComputePassEncoder) End() error {
+ 	if p.ended {
+diff --git a/internal/encoder/inline_validate.go b/internal/encoder/inline_validate.go
+new file mode 100644
+index 0000000..e55e189
+--- /dev/null
++++ b/internal/encoder/inline_validate.go
+@@ -0,0 +1,76 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2027 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package encoder
++
++import (
++	"fmt"
++
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/wgpu/internal/core"
++	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/pipeline"
++)
++
++// validateRawMSLInlineBytes checks before a native dispatch that:
++//  1. Every inline-marked placeholder binding of the bound raw MSL pipeline has
++//     active SetBytes data (placeholder entries are omitted from bind groups).
++//  2. Every active SetBytes payload at a Metal buffer slot used by the bound
++//     pipeline is at least as large as Metal reflection's BufferDataSize for
++//     that (group, binding), whether the slot is inline-marked or overrides a
++//     normal buffer binding (including after a compatible pipeline switch).
++func validateRawMSLInlineBytes(method string, pl *pipeline.ComputePipeline, inlineBytes map[uint32][]byte) error {
++	if pl == nil {
++		return nil
++	}
++	native, ok := pl.HAL().(hal.ComputePipelineNative)
++	if !ok || !native.NativeMSL() {
++		return nil
++	}
++	for groupIdx, bgl := range pl.BindGroupLayouts() {
++		if bgl == nil {
++			continue
++		}
++		for _, entry := range bgl.Entries() {
++			if entry.Visibility&gputypes.ShaderStageCompute == 0 || entry.Buffer == nil {
++				continue
++			}
++			slot, ok := native.MetalBufferSlot(uint32(groupIdx), entry.Binding)
++			if !ok {
++				continue
++			}
++			data, has := inlineBytes[slot]
++			if bgl.IsInlineBinding(entry.Binding) && (!has || len(data) == 0) {
++				return fmt.Errorf("wgpu: ComputePass.%s: inline binding (%d, %d) at Metal slot %d has no SetBytes data",
++					method, groupIdx, entry.Binding, slot)
++			}
++			if has {
++				if reqSize, ok := native.BufferDataSize(uint32(groupIdx), entry.Binding); ok && uint64(len(data)) < reqSize {
++					return fmt.Errorf("wgpu: ComputePass.%s: SetBytes at slot %d has %d bytes, smaller than reflected bufferDataSize %d",
++						method, slot, len(data), reqSize)
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// redirtyInlineOnRebind marks still-active inline overrides dirty whenever
++// Binder.Flush will replay bind groups (rebindStart < MaxBindGroups), so an
++// unrelated lower-group SetBindGroup replay does not clobber a higher-group
++// inline override whose dirty bit was already cleared. Explicit SetBindGroup
++// replacements have already removed their slots via clearInlineForBindGroup.
++func redirtyInlineOnRebind(rebindStart uint32, inlineBytes map[uint32][]byte, inlineDirty map[uint32]struct{}) map[uint32]struct{} {
++	if rebindStart >= core.MaxBindGroups || len(inlineBytes) == 0 {
++		return inlineDirty
++	}
++	if inlineDirty == nil {
++		inlineDirty = make(map[uint32]struct{}, len(inlineBytes))
++	}
++	for slot := range inlineBytes {
++		inlineDirty[slot] = struct{}{}
++	}
++	return inlineDirty
++}
+diff --git a/internal/encoder/inline_validate_test.go b/internal/encoder/inline_validate_test.go
+new file mode 100644
+index 0000000..83c64b7
+--- /dev/null
++++ b/internal/encoder/inline_validate_test.go
+@@ -0,0 +1,82 @@
++//go:build !rust && !(js && wasm)
++
++// Copyright 2027 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++package encoder
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/gogpu/gputypes"
++	"github.com/gogpu/wgpu/internal/core"
++	"github.com/gogpu/wgpu/internal/hal"
++	"github.com/gogpu/wgpu/internal/pipeline"
++	"github.com/gogpu/wgpu/internal/resource"
++)
++
++type sizedNativePipeline struct {
++	hal.ComputePipeline
++	sizes map[[2]uint32]uint64
++	slots map[[2]uint32]uint32
++}
++
++func (p *sizedNativePipeline) Destroy()        {}
++func (p *sizedNativePipeline) NativeMSL() bool { return true }
++func (p *sizedNativePipeline) BufferDataSize(group, binding uint32) (uint64, bool) {
++	v, ok := p.sizes[[2]uint32{group, binding}]
++	return v, ok
++}
++func (p *sizedNativePipeline) MetalBufferSlot(group, binding uint32) (uint32, bool) {
++	v, ok := p.slots[[2]uint32{group, binding}]
++	return v, ok
++}
++func (p *sizedNativePipeline) ThreadExecutionWidth() (uint32, bool)          { return 32, true }
++func (p *sizedNativePipeline) MaxTotalThreadsPerThreadgroup() (uint32, bool) { return 1024, true }
++
++func TestValidateRawMSLInlineBytes(t *testing.T) {
++	bgl := resource.NewBindGroupLayout(nil, nil, []gputypes.BindGroupLayoutEntry{
++		{Binding: 0, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++		{Binding: 1, Visibility: gputypes.ShaderStageCompute, Buffer: &gputypes.BufferBindingLayout{}},
++	})
++	bgl.SetInlineBindings([]uint32{1})
++	pl := pipeline.NewComputePipeline(&pipeline.ComputePipelineInit{
++		HAL: &sizedNativePipeline{
++			sizes: map[[2]uint32]uint64{{0, 0}: 32, {0, 1}: 16},
++			slots: map[[2]uint32]uint32{{0, 0}: 0, {0, 1}: 1},
++		},
++		BindGroupLayouts: []*resource.BindGroupLayout{bgl},
++	})
++
++	// Missing required inline slot 1 must fail.
++	if err := validateRawMSLInlineBytes("DispatchThreads", pl, nil); err == nil || !strings.Contains(err.Error(), "no SetBytes data") {
++		t.Fatalf("missing inline slot: got %v, want no SetBytes data", err)
++	}
++	// Undersized inline slot 1 (8 < 16) must fail.
++	if err := validateRawMSLInlineBytes("DispatchThreadgroups", pl, map[uint32][]byte{1: make([]byte, 8)}); err == nil || !strings.Contains(err.Error(), "smaller than reflected") {
++		t.Fatalf("undersized inline slot: got %v, want smaller than reflected", err)
++	}
++	// Undersized override on normal buffer slot 0 (16 < 32) must fail.
++	if err := validateRawMSLInlineBytes("DispatchThreads", pl, map[uint32][]byte{0: make([]byte, 16), 1: make([]byte, 16)}); err == nil || !strings.Contains(err.Error(), "slot 0") {
++		t.Fatalf("undersized normal override: got %v, want slot 0 size error", err)
++	}
++	// Exact/sufficient sizes pass.
++	if err := validateRawMSLInlineBytes("DispatchThreads", pl, map[uint32][]byte{0: make([]byte, 32), 1: make([]byte, 16)}); err != nil {
++		t.Fatalf("valid sizes rejected: %v", err)
++	}
++}
++
++func TestRedirtyInlineOnRebind(t *testing.T) {
++	inlineBytes := map[uint32][]byte{5: {1, 2, 3, 4}}
++	// No replay (rebindStart == MaxBindGroups): dirty stays empty.
++	dirty := redirtyInlineOnRebind(core.MaxBindGroups, inlineBytes, nil)
++	if len(dirty) != 0 {
++		t.Fatalf("no rebind: dirty = %v, want empty", dirty)
++	}
++	// Replay (rebindStart == 0): active slot 5 is re-dirtied.
++	dirty = redirtyInlineOnRebind(0, inlineBytes, nil)
++	if _, ok := dirty[5]; !ok {
++		t.Fatalf("rebindStart=0: slot 5 not re-dirtied: %v", dirty)
++	}
++}
+diff --git a/internal/encoder/native_msl_test.go b/internal/encoder/native_msl_test.go
+index 476ec9a..4424a88 100644
+--- a/internal/encoder/native_msl_test.go
++++ b/internal/encoder/native_msl_test.go
+@@ -36,6 +36,8 @@ func (p *recordingNativePass) DispatchThreads(threads, tg [3]uint32) {
+ func (p *recordingNativePass) DispatchThreadgroups(groups, tg [3]uint32) {
+ 	p.calls = append(p.calls, nativePassCall{kind: "threadgroups", a: groups, b: tg})
+ }
++func (p *recordingNativePass) SetBytes(uint32, []byte) {}
++func (p *recordingNativePass) ClearInlineBytes()       {}
+ 
+ type plainHALPass struct {
+ 	hal.ComputePassEncoder
+diff --git a/internal/hal/command.go b/internal/hal/command.go
+index d4bdbcf..edcbf20 100644
+--- a/internal/hal/command.go
++++ b/internal/hal/command.go
+@@ -179,9 +179,18 @@ type ComputePassEncoder interface {
+ 	DispatchIndirect(buffer Buffer, offset uint64)
+ }
+ 
++// Limits of the raw MSL native compute pass extension.
++const (
++	// MaxSetBytesLength is Metal's maximum inline setBytes length in bytes.
++	MaxSetBytesLength = 4096
++	// MaxNativeBufferBindings is Metal's buffer argument table size.
++	MaxNativeBufferBindings = 31
++)
++
+ // ComputePassNative is an optional capability for raw MSL compute passes.
+-// It provides Metal's exact total-thread and explicit-threadgroup dispatch,
+-// without changing the portable ComputePassEncoder interface.
++// It provides Metal's exact total-thread and explicit-threadgroup dispatch and
++// inline setBytes parameters, without changing the portable ComputePassEncoder
++// interface.
+ type ComputePassNative interface {
+ 	// DispatchThreads dispatches an exact grid of total threads (Metal
+ 	// dispatchThreads:threadsPerThreadgroup:). It requires a raw MSL pipeline.
+@@ -190,6 +199,18 @@ type ComputePassNative interface {
+ 	// threadsPerThreadgroup (Metal dispatchThreadgroups:threadsPerThreadgroup:).
+ 	// It requires a raw MSL pipeline.
+ 	DispatchThreadgroups(threadgroups, threadsPerThreadgroup [3]uint32)
++	// SetBytes binds inline bytes at a Metal buffer index
++	// (setBytes:length:atIndex:). It requires a bound raw MSL pipeline. The
++	// caller transfers ownership of data to the backend, which may retain the
++	// slice until the pass ends; the caller must not mutate or reuse it. The
++	// core encoder copies the public caller's slice before calling this.
++	// length must be in 1..MaxSetBytesLength and binding below
++	// MaxNativeBufferBindings.
++	SetBytes(binding uint32, data []byte)
++	// ClearInlineBytes forgets all inline bytes stored on the pass. Already
++	// encoded command state is overwritten by the bind group rebind the core
++	// encoder performs on pipeline switch.
++	ClearInlineBytes()
+ }
+ 
+ // RenderBundle is a pre-recorded set of render commands.
+diff --git a/internal/hal/metal/encoder.go b/internal/hal/metal/encoder.go
+index eae3d10..9abf036 100644
+--- a/internal/hal/metal/encoder.go
++++ b/internal/hal/metal/encoder.go
+@@ -1152,6 +1152,11 @@ type ComputePassEncoder struct {
+ 	// and binding. A dispatch copies these sizes into naga's `_buffer_sizes`
+ 	// argument.
+ 	bindingSizes map[[2]uint32]uint64
++
++	// inline holds raw MSL inline bytes set at Metal buffer indices. Dirty slots
++	// are encoded with setBytes:length:atIndex: once, after bind groups are
++	// applied and before the next native dispatch; unchanged slots stay bound.
++	inline inlineByteState
+ }
+ 
+ // End finishes the compute pass.
+@@ -1193,6 +1198,9 @@ func (e *ComputePassEncoder) SetBindGroup(index uint32, group hal.BindGroup, off
+ 		}
+ 		switch res.kind {
+ 		case mslmap.KindBuffer:
++			// A bind group set after SetBytes replaces inline bytes at the slots
++			// it binds.
++			e.inline.Clear(uint32(slot))
+ 			if res.accelerationStructure {
+ 				e.waitAccelerationStructureFence()
+ 				_ = MsgSend(e.raw, Sel("setAccelerationStructure:atBufferIndex:"), res.handle, slot)
+@@ -1261,6 +1269,37 @@ func boundBufferSize(res gputypes.BufferBinding) uint64 {
+ 	return 0
+ }
+ 
++// SetBytes binds inline bytes at a Metal buffer index for subsequent native
++// dispatches. It is accepted only for a bound raw MSL pipeline; it adopts data
++// (the core encoder already copied the public caller's slice) and length must
++// be in 1..hal.MaxSetBytesLength.
++func (e *ComputePassEncoder) SetBytes(binding uint32, data []byte) {
++	if e.pipeline == nil || !e.pipeline.nativeMSL {
++		return
++	}
++	e.inline.SetOwned(binding, data)
++}
++
++// ClearInlineBytes forgets stored inline bytes. Already encoded setBytes state
++// is replaced by the bind group rebind performed by the core encoder on
++// pipeline switch.
++func (e *ComputePassEncoder) ClearInlineBytes() {
++	e.inline.Reset()
++}
++
++// encodeInlineBytes encodes inline byte slots dirtied since the previous
++// native dispatch. Unchanged slots remain bound in the command encoder and are
++// not re-emitted.
++func (e *ComputePassEncoder) encodeInlineBytes() {
++	dirty := e.inline.TakeDirty()
++	for _, index := range dirty {
++		data := e.inline.Data(index)
++		_ = msgSendSetBytes(e.raw, Sel("setBytes:length:atIndex:"),
++			unsafe.Pointer(&data[0]), NSUInteger(len(data)), NSUInteger(index))
++		runtime.KeepAlive(data)
++	}
++}
++
+ // DispatchThreads dispatches an exact grid of total threads, matching Metal's
+ // dispatchThreads:threadsPerThreadgroup:. Raw MSL kernels that use
+ // threads_per_grid or in-thread coordinates rely on this exact form.
+@@ -1269,6 +1308,7 @@ func (e *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]u
+ 		return
+ 	}
+ 	e.bindBufferSizes()
++	e.encodeInlineBytes()
+ 	grid := MTLSize{
+ 		Width:  NSUInteger(threads[0]),
+ 		Height: NSUInteger(threads[1]),
+@@ -1293,6 +1333,7 @@ func (e *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 		return
+ 	}
+ 	e.bindBufferSizes()
++	e.encodeInlineBytes()
+ 	groups := MTLSize{
+ 		Width:  NSUInteger(threadgroups[0]),
+ 		Height: NSUInteger(threadgroups[1]),
+diff --git a/internal/hal/metal/inline_bytes.go b/internal/hal/metal/inline_bytes.go
+new file mode 100644
+index 0000000..49c1b73
+--- /dev/null
++++ b/internal/hal/metal/inline_bytes.go
+@@ -0,0 +1,73 @@
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++//go:build darwin && !(js && wasm)
++
++package metal
++
++import (
++	"slices"
++
++	"github.com/gogpu/wgpu/internal/hal"
++)
++
++// inlineByteState holds raw MSL inline bytes set with setBytes:length:atIndex:.
++// The core encoder copies the public caller's slice before transferring
++// ownership here; SetOwned adopts the slice without another copy. dirty tracks
++// slots that still need to be encoded on the next native dispatch so unchanged
++// slots are not re-emitted.
++type inlineByteState struct {
++	data  map[uint32][]byte
++	dirty map[uint32]struct{}
++}
++
++// SetOwned adopts data for binding and marks the slot dirty. The caller must
++// not mutate data afterward. It rejects empty, oversized, or out-of-table
++// bindings without changing existing state.
++func (s *inlineByteState) SetOwned(binding uint32, data []byte) bool {
++	if binding >= hal.MaxNativeBufferBindings || len(data) == 0 || len(data) > hal.MaxSetBytesLength {
++		return false
++	}
++	if s.data == nil {
++		s.data = make(map[uint32][]byte)
++		s.dirty = make(map[uint32]struct{})
++	}
++	s.data[binding] = data
++	s.dirty[binding] = struct{}{}
++	return true
++}
++
++// Clear forgets inline bytes at binding, for a bind group that now covers the
++// slot.
++func (s *inlineByteState) Clear(binding uint32) {
++	delete(s.data, binding)
++	delete(s.dirty, binding)
++}
++
++// Reset forgets all inline bytes.
++func (s *inlineByteState) Reset() {
++	s.data = nil
++	s.dirty = nil
++}
++
++// Data returns the bytes stored at binding, or nil.
++func (s *inlineByteState) Data(binding uint32) []byte {
++	return s.data[binding]
++}
++
++// TakeDirty returns the dirty slot indices in ascending order and marks them
++// clean. The caller encodes each slot's current Data into the command encoder.
++func (s *inlineByteState) TakeDirty() []uint32 {
++	if len(s.dirty) == 0 {
++		return nil
++	}
++	out := make([]uint32, 0, len(s.dirty))
++	for binding := range s.dirty {
++		out = append(out, binding)
++	}
++	for _, binding := range out {
++		delete(s.dirty, binding)
++	}
++	slices.Sort(out)
++	return out
++}
+diff --git a/internal/hal/metal/inline_bytes_test.go b/internal/hal/metal/inline_bytes_test.go
+new file mode 100644
+index 0000000..7cd7b79
+--- /dev/null
++++ b/internal/hal/metal/inline_bytes_test.go
+@@ -0,0 +1,130 @@
++// Copyright 2026 The GoGPU Authors
++// SPDX-License-Identifier: MIT
++
++//go:build darwin && !(js && wasm)
++
++package metal
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/gogpu/wgpu/internal/hal"
++)
++
++func TestInlineByteStateOwnsAndDirtyOnce(t *testing.T) {
++	var s inlineByteState
++	src := []byte{1, 2, 3, 4}
++	if !s.SetOwned(20, src) {
++		t.Fatal("SetOwned(20) rejected")
++	}
++	if got := s.Data(20); !bytes.Equal(got, []byte{1, 2, 3, 4}) {
++		t.Errorf("stored data = %v, want owned data", got)
++	}
++	if got := s.TakeDirty(); len(got) != 1 || got[0] != 20 {
++		t.Errorf("first TakeDirty = %v, want [20]", got)
++	}
++	if got := s.TakeDirty(); got != nil {
++		t.Errorf("second TakeDirty = %v, want nil", got)
++	}
++	if got := s.Data(20); !bytes.Equal(got, []byte{1, 2, 3, 4}) {
++		t.Errorf("data after clean = %v, want still present", got)
++	}
++}
++
++func TestInlineByteStateReplacementAndSortedDirty(t *testing.T) {
++	var s inlineByteState
++	if !s.SetOwned(5, []byte{1}) || !s.SetOwned(2, []byte{2}) || !s.SetOwned(5, []byte{3, 4}) {
++		t.Fatal("SetOwned rejected valid data")
++	}
++	if got := s.TakeDirty(); len(got) != 2 || got[0] != 2 || got[1] != 5 {
++		t.Errorf("TakeDirty = %v, want sorted [2 5]", got)
++	}
++	if got := s.Data(5); !bytes.Equal(got, []byte{3, 4}) {
++		t.Errorf("replacement data = %v, want [3 4]", got)
++	}
++	// Re-setting a slot marks it dirty again.
++	if !s.SetOwned(5, []byte{5}) {
++		t.Fatal("replacement SetOwned rejected")
++	}
++	if got := s.TakeDirty(); len(got) != 1 || got[0] != 5 {
++		t.Errorf("TakeDirty after replace = %v, want [5]", got)
++	}
++}
++
++func TestInlineByteStateBindGroupOrdering(t *testing.T) {
++	var s inlineByteState
++	// Bind group first, then SetBytes: the inline bytes override the slot and
++	// are encoded on the next dispatch.
++	s.Clear(22)
++	if !s.SetOwned(22, []byte{1, 2, 3, 4}) {
++		t.Fatal("SetBytes after bind group rejected")
++	}
++	if got := s.TakeDirty(); len(got) != 1 || got[0] != 22 {
++		t.Fatalf("dirty after SetBytes = %v, want [22]", got)
++	}
++	// A later bind group covering the slot clears the inline bytes and they are
++	// not re-emitted for the next dispatch.
++	s.Clear(22)
++	if s.Data(22) != nil {
++		t.Error("bind group after SetBytes did not clear slot")
++	}
++	if got := s.TakeDirty(); len(got) != 0 {
++		t.Errorf("cleared slot still dirty: %v", got)
++	}
++	// SetBytes again after the bind group overrides the slot and marks it dirty.
++	if !s.SetOwned(22, []byte{5, 6, 7, 8}) {
++		t.Fatal("SetBytes after later bind group rejected")
++	}
++	if got := s.TakeDirty(); len(got) != 1 || got[0] != 22 {
++		t.Errorf("dirty after replacement SetBytes = %v, want [22]", got)
++	}
++}
++
++func TestInlineByteStateClearResetAndValidation(t *testing.T) {
++	var s inlineByteState
++	if s.SetOwned(1, nil) {
++		t.Error("empty data should be rejected")
++	}
++	if s.SetOwned(1, make([]byte, hal.MaxSetBytesLength+1)) {
++		t.Error("oversized data should be rejected")
++	}
++	if s.SetOwned(hal.MaxNativeBufferBindings, []byte{1}) {
++		t.Error("binding out of table should be rejected")
++	}
++	if !s.SetOwned(1, []byte{7}) {
++		t.Fatal("valid SetOwned rejected")
++	}
++	s.Clear(1)
++	if s.Data(1) != nil {
++		t.Error("Clear should remove data")
++	}
++	if got := s.TakeDirty(); len(got) != 0 {
++		t.Errorf("after Clear dirty = %v, want none", got)
++	}
++	// Invalid set on existing slot leaves its data and clean state alone.
++	if !s.SetOwned(2, []byte{8}) {
++		t.Fatal("SetOwned(2) rejected")
++	}
++	_ = s.TakeDirty()
++	if s.SetOwned(2, make([]byte, hal.MaxSetBytesLength+1)) {
++		t.Error("oversized replacement should be rejected")
++	}
++	if got := s.Data(2); !bytes.Equal(got, []byte{8}) {
++		t.Errorf("data mutated by invalid SetOwned: %v, want [8]", got)
++	}
++	if got := s.TakeDirty(); len(got) != 0 {
++		t.Errorf("dirty changed by invalid SetOwned: %v", got)
++	}
++	// Reset drops all data and dirty slots.
++	if !s.SetOwned(3, []byte{9}) {
++		t.Fatal("SetOwned(3) rejected")
++	}
++	s.Reset()
++	if s.Data(2) != nil || s.Data(3) != nil {
++		t.Error("Reset should clear all data")
++	}
++	if got := s.TakeDirty(); len(got) != 0 {
++		t.Errorf("Reset left dirty slots: %v", got)
++	}
++}
