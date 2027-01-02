@@ -1,4 +1,4 @@
-From c619fc8753506aa9174bd31e975b5071c43cabdd Mon Sep 17 00:00:00 2001
+From a7d7b9f5af09df03bc995e1f112efcf62e5b439b Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:52:42 -0800
 Subject: [PATCH 4/8] feat(metal): add raw MSL compute pipeline reflection and

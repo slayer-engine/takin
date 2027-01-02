@@ -1,4 +1,4 @@
-From 3815776c3e29b6b15883b9a035d997b5aa5a1acb Mon Sep 17 00:00:00 2001
+From dc28dfc6fcf33be93da59f6e88bde37138bdecec Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:55:29 -0800
 Subject: [PATCH 8/8] feat(metal): expose ComputePassEncoder.SetBytes with
@@ -11,13 +11,13 @@ Subject: [PATCH 8/8] feat(metal): expose ComputePassEncoder.SetBytes with
  docs/NATIVE-MSL.md                       |  16 +
  internal/encoder/binder.go               |   7 +
  internal/encoder/computepass_browser.go  |   4 +
- internal/encoder/computepass_native.go   | 179 ++++++++
+ internal/encoder/computepass_native.go   | 189 +++++++++
  internal/encoder/computepass_rust.go     |   4 +
  internal/encoder/native_msl_test.go      | 493 +++++++++++++++++++++--
  tools/apigolden/testdata/api_rust.txt    |   1 +
  tools/apigolden/testdata/api_wasm.txt    |   1 +
  tools/apigolden/testdata/api_windows.txt |   1 +
- 12 files changed, 689 insertions(+), 44 deletions(-)
+ 12 files changed, 699 insertions(+), 44 deletions(-)
 
 diff --git a/computepass_browser.go b/computepass_browser.go
 index d0de10e..c0b7f01 100644
@@ -137,7 +137,7 @@ index 46aaf1c..cc2376c 100644
  func (p *ComputePassEncoder) End() error {
  	if p.released {
 diff --git a/internal/encoder/computepass_native.go b/internal/encoder/computepass_native.go
-index 00eeb6d..0842aea 100644
+index 00eeb6d..d97b9ec 100644
 --- a/internal/encoder/computepass_native.go
 +++ b/internal/encoder/computepass_native.go
 @@ -5,6 +5,7 @@ package encoder
@@ -323,17 +323,35 @@ index 00eeb6d..0842aea 100644
  		count := (uint64(threads[dim]) + uint64(threadsPerThreadgroup[dim]) - 1) / uint64(threadsPerThreadgroup[dim])
  		if count > limit {
  			p.encoder.SetError(fmt.Errorf(
-@@ -260,6 +401,7 @@ func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]u
+@@ -256,10 +397,16 @@ func (p *ComputePassEncoder) DispatchThreads(threads, threadsPerThreadgroup [3]u
+ 			return
+ 		}
+ 	}
++	if err := validateRawMSLInlineBytes(method, p.currentPipeline, p.inlineBytes); err != nil {
++		p.encoder.SetError(err)
++		return
++	}
+ 	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
  		return
  	}
++	p.inlineDirty = redirtyInlineOnRebind(p.binder.RebindStart(), p.inlineBytes, p.inlineDirty)
  	p.flushBindGroups()
 +	p.applyInlineBytes()
  	p.core.DispatchThreads(threads, threadsPerThreadgroup)
  }
  
-@@ -289,9 +431,46 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+@@ -285,13 +432,55 @@ func (p *ComputePassEncoder) DispatchThreadgroups(threadgroups, threadsPerThread
+ 	if !p.validateNativeThreadgroup(method, threadsPerThreadgroup) {
  		return
  	}
++	if err := validateRawMSLInlineBytes(method, p.currentPipeline, p.inlineBytes); err != nil {
++		p.encoder.SetError(err)
++		return
++	}
+ 	if !p.flushDispatch(method, nil, track.BufferUsesNone) {
+ 		return
+ 	}
++	p.inlineDirty = redirtyInlineOnRebind(p.binder.RebindStart(), p.inlineBytes, p.inlineDirty)
  	p.flushBindGroups()
 +	p.applyInlineBytes()
  	p.core.DispatchThreadgroups(threadgroups, threadsPerThreadgroup)

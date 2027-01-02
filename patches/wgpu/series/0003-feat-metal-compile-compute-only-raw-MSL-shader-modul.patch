@@ -1,4 +1,4 @@
-From 67af428ed935bd90b5e491bdadf2d8e0a3874802 Mon Sep 17 00:00:00 2001
+From fdabcdae5be52b48d10e59cd163a044053e2c037 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:51:23 -0800
 Subject: [PATCH 3/8] feat(metal): compile compute-only raw MSL shader modules

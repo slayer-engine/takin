@@ -1,4 +1,4 @@
-From 002ea172d88f837f88873a42f8022d96b0be0389 Mon Sep 17 00:00:00 2001
+From 6872ab9c0199854e1ba565ef330a4e877e4fb7ba Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:53:15 -0800
 Subject: [PATCH 5/8] feat(metal): add InlineBindings layout markers for raw

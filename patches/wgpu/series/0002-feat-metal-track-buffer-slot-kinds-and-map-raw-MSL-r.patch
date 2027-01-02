@@ -1,4 +1,4 @@
-From e26d525202a8f095eb97efab1c3acde181349fed Mon Sep 17 00:00:00 2001
+From 62d4f3e035bd15dd9b2857387988a71af019fa20 Mon Sep 17 00:00:00 2001
 From: jane-michelle arc <jmich@fastmail.nl>
 Date: Fri, 1 Jan 2027 18:50:01 -0800
 Subject: [PATCH 2/8] feat(metal): track buffer slot kinds and map raw MSL

@@ -1,13 +1,13 @@
 # wgpu patch manifest (fail-closed)
 base f716addf01b064ee8fe0b04ce80ecf38ed691f70
 pr541_tree 640231d2440e5ab6b2fa68713c089324e030c27b
-final_tree df4e818380d01e971cbdd4eadd906ee14abf9b52
+final_tree ecde7a73e125ef98c815585b51fb3ea185686daf
 patch upstream/0001-feat-metal-ray-queries-through-the-public-API.patch e21bb904996c5a694bea554967989a95632a647ab74bb69a2926138f696e2c33
-patch series/0001-feat-metal-map-acceleration-structure-preference-fla.patch e2c7e60f0cef5bbf7beacc381bff2f823200c82d031d5872e3e2038a7547e170
-patch series/0002-feat-metal-track-buffer-slot-kinds-and-map-raw-MSL-r.patch cd99853d700e79ae910a5c5a4a2f341805ea51a8130a13f5ab12966f5514b3a2
-patch series/0003-feat-metal-compile-compute-only-raw-MSL-shader-modul.patch edfddd3a14119b765d442c5f7d5c4b740f1ef8bd134a77f0d612d3a4c743cb75
-patch series/0004-feat-metal-add-raw-MSL-compute-pipeline-reflection-a.patch 97f26a50c717abcd0d6ffdbd9b24f9f737c68e5b0310d441929de324e3d67b82
-patch series/0005-feat-metal-add-InlineBindings-layout-markers-for-raw.patch 1eaf0e3ad2507e10b526d3d1ac5f8eb8d44b03d81038effea12b97a54c7f0475
-patch series/0006-feat-metal-add-DispatchThreads-and-DispatchThreadgro.patch 836c3dc319cf39f8c8fed41339e94bcfddfd08877e81e233a5239550d7a19e58
-patch series/0007-feat-metal-add-inline-byte-state-and-HAL-encoding-fo.patch afab32dbd6807d1f579337f229319722f1cbdbd33b067ecf0cbff6d2f0f576c8
-patch series/0008-feat-metal-expose-ComputePassEncoder.SetBytes-with-p.patch 914c31662f2f4e0c07aa351dc8be644332578cd96c3d4d588d3b336ccb85a752
+patch series/0001-feat-metal-map-acceleration-structure-preference-fla.patch d672827ca2c015a6a2464cd29c9967a1d7e0d0f69754987246b6919a51f55874
+patch series/0002-feat-metal-track-buffer-slot-kinds-and-map-raw-MSL-r.patch 15f555b30efb07b6a941516c09df49531e272377c4d4c05f8141930f10922604
+patch series/0003-feat-metal-compile-compute-only-raw-MSL-shader-modul.patch 21e217cd222a41c795d8f9ece5822cbe2340d64725c7405ea460cf204e3362ff
+patch series/0004-feat-metal-add-raw-MSL-compute-pipeline-reflection-a.patch 200c8fc36b6b5ff8a720d0b1a5127f548e2681506c0e02cb578ff1a437bf3e6c
+patch series/0005-feat-metal-add-InlineBindings-layout-markers-for-raw.patch 9a2341512d7b1301f818a1ed7c670a8e8794dfc1eed95938c694d0ced0244817
+patch series/0006-feat-metal-add-DispatchThreads-and-DispatchThreadgro.patch 0fb1666c25dd5f0b29e08aeab102aca3525a23e7c6bdcd8e1629a4283a16f08b
+patch series/0007-feat-metal-add-inline-byte-state-and-HAL-encoding-fo.patch 49f1f71c5745cd5a03e401e75701ea38fffac69543820f746e1a348ee7f7d824
+patch series/0008-feat-metal-expose-ComputePassEncoder.SetBytes-with-p.patch fafa8d9c42b8d1ad2a1db5c260d6f3ae68183203d8f9c9ec41a096369ac15171
